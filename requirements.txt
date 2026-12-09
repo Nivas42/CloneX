@@ -1,0 +1,11 @@
+pyrotgfork
+tgcrypto
+python-dotenv
+psutil
+Dnspython
+uvloop
+git+https://github.com/rahulps1000/pyropatch.git@pyrotgfork
+pytz
+asyncio
+aiosqlite
+marshmallow
