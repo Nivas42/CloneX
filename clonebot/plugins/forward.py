@@ -13,7 +13,13 @@ from pyrogram import filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Kb
-from pyrogram.types import LinkPreviewOptions
+from pyrogram.types import (
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    LinkPreviewOptions,
+)
 
 from __main__ import bot, user
 from clonebot import ADMINS, LOGGER
@@ -53,13 +59,13 @@ def _to_int(x):
         return int(x[0])
 
 
-def _record(src, dst, ok):
+def _record(src, dst, ok, n=1):
     if ok:
-        STATS["ok"] += 1
-        PAIR_COUNTS[(src, dst)] = PAIR_COUNTS.get((src, dst), 0) + 1
+        STATS["ok"] += n
+        PAIR_COUNTS[(src, dst)] = PAIR_COUNTS.get((src, dst), 0) + n
         STATS["last"] = ui.now_ist("%I:%M:%S %p - %d %b %Y")
     else:
-        STATS["failed"] += 1
+        STATS["failed"] += n
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +157,9 @@ async def _handle(message, via):
     LOGGER.info("Source post: chat=%s msg=%s via=%s", curr_chat, message.id, via)
     if _already_handled(curr_chat, message.id):
         return
+    if message.media_group_id:  # part of an album: collect it, send as ONE album
+        _collect_album(message)
+        return
     for chat in await get_dest_by_source(curr_chat):
         await copy_message(message, chat)
 
@@ -202,6 +211,91 @@ async def _fallback_send(message, chat_id):
     except Exception as e:
         LOGGER.error("Fallback send failed for %s/%s: %s", message.chat.id, message.id, e)
         return False
+
+
+# ---------------------------------------------------------------------------
+# Albums ("bundles"): Telegram delivers each file as its own update, so we wait
+# until no new part arrived for ALBUM_WAIT seconds, then send them together.
+# ---------------------------------------------------------------------------
+ALBUM_WAIT = 2.5
+_ALBUMS = {}  # (chat_id, media_group_id) -> {"client", "msgs", "last"}
+_ALBUM_TASKS = set()
+
+
+def _collect_album(message):
+    key = (message.chat.id, message.media_group_id)
+    bucket = _ALBUMS.get(key)
+    if bucket is None:
+        bucket = _ALBUMS[key] = {"client": message._client, "msgs": {}, "last": 0.0}
+        task = asyncio.create_task(_flush_album(key))
+        _ALBUM_TASKS.add(task)
+        task.add_done_callback(_ALBUM_TASKS.discard)
+    bucket["msgs"][message.id] = message
+    bucket["last"] = time.monotonic()
+
+
+def _input_media(msg):
+    """Build the album item for one source message (None if not album-able)."""
+    if not msg.media:
+        return None
+    kind = msg.media.value
+    media = getattr(msg, kind, None)
+    if media is None or not hasattr(media, "file_id"):
+        return None
+    caption = msg.caption.html if msg.caption else ""
+    cls = {
+        "photo": InputMediaPhoto,
+        "video": InputMediaVideo,
+        "audio": InputMediaAudio,
+        "document": InputMediaDocument,
+    }.get(kind)
+    return cls(media.file_id, caption=caption) if cls else None
+
+
+async def _flush_album(key):
+    while True:
+        bucket = _ALBUMS.get(key)
+        wait = bucket["last"] + ALBUM_WAIT - time.monotonic()
+        if wait <= 0:
+            break
+        await asyncio.sleep(wait)
+    bucket = _ALBUMS.pop(key)
+    client, src = bucket["client"], key[0]
+    msgs = sorted(bucket["msgs"].values(), key=lambda m: m.id)
+    try:  # ask Telegram for the complete album (in case a part was missed)
+        full = await client.get_media_group(src, msgs[0].id)
+        if len(full) >= len(msgs):
+            msgs = sorted(full, key=lambda m: m.id)
+    except Exception as e:
+        LOGGER.warning("Could not load full album %s/%s: %s", src, key[1], e)
+    LOGGER.info("Forwarding album of %s file(s) from %s", len(msgs), src)
+    for chat in await get_dest_by_source(src):
+        await copy_album(client, msgs, src, chat)
+
+
+async def copy_album(client, msgs, src, chat_id, attempts=5):
+    media = [m for m in (_input_media(x) for x in msgs) if m is not None]
+    n = len(msgs)
+    # 1) send as a new album, 2) copy the album, 3) copy files one by one
+    senders = []
+    if media and len(media) == n:
+        senders.append(lambda: client.send_media_group(chat_id, media))
+    senders.append(lambda: client.copy_media_group(chat_id, src, msgs[0].id))
+    for send in senders:
+        for _ in range(attempts):
+            try:
+                await send()
+                _record(src, chat_id, True, n)
+                await asyncio.sleep(1)
+                return
+            except FloodWait as e:
+                LOGGER.warning("FloodWait %ss while sending album", e.value)
+                await asyncio.sleep(e.value + 1)
+            except Exception as e:
+                LOGGER.error("Album send failed for %s -> %s: %s", src, chat_id, e)
+                break
+    for m in msgs:  # last resort: still deliver every file
+        await copy_message(m, chat_id)
 
 
 async def copy_message(message, chat_id, attempts=5):
