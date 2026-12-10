@@ -6,6 +6,7 @@
 
 import asyncio
 import random
+import re
 import time
 
 from pyrogram import filters
@@ -108,7 +109,8 @@ def fit_caption(caption, limit=1024):
 async def get_caption(original_caption, file_name):
     custom = await get_custom_caption()
     if custom:
-        return custom.replace("{file_name}", file_name or "")
+        clean_name = re.sub(r"_group_\d+$", "", file_name or "")  # album marker added by /index
+        return custom.replace("{file_name}", clean_name)
     return original_caption
 
 
@@ -439,11 +441,13 @@ async def clone_open(bot, query):
 
 @bot.on_message(filters.command("total") & filters.user(ADMINS))
 async def total_cmd(bot, message):
+    chat_id = message.chat.id
+    await ui.delete_quiet(message)
     try:
-        await message.reply_text(f"📦 Files in database: `{ui.num(await count_documents())}`", quote=True)
+        await ui.notice(bot, chat_id, f"📦 Files in database: `{ui.num(await count_documents())}`", 30)
     except Exception as e:
         LOGGER.error(e)
-        await message.reply_text(f"❌ Error: `{e}`", quote=True)
+        await ui.notice(bot, chat_id, f"❌ Error: `{e}`", 30)
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +518,9 @@ async def start_clone_flow(chat_id, user_id):
 
 @bot.on_message(filters.command("clone") & filters.user(ADMINS))
 async def clone_cmd(bot, message):
-    await start_clone_flow(message.chat.id, message.from_user.id)
+    chat_id, user_id = message.chat.id, message.from_user.id
+    await ui.delete_quiet(message)  # keep the chat clean
+    await start_clone_flow(chat_id, user_id)
 
 
 @bot.on_callback_query(filters.regex("^clone_new$") & filters.user(ADMINS))
