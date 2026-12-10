@@ -98,13 +98,15 @@ async def chat_add(bot, query):
 
 @bot.on_message(filters.command("addchat") & filters.user(ADMINS))
 async def addchat_cmd(bot, message):
+    chat_id = message.chat.id
+    await ui.delete_quiet(message)
     try:
         src, dst = int(message.command[1]), int(message.command[2])
     except (IndexError, ValueError):
-        await message.reply_text("Usage: `/addchat SOURCE_ID DEST_ID`\nOr use /chats for the button flow.", quote=True)
+        await ui.notice(bot, chat_id, "Usage: `/addchat SOURCE_ID DEST_ID`\nOr use /chats for the button flow.", 15)
         return
     _, text = await _add_pair(src, dst)
-    await message.reply_text(text, quote=True)
+    await ui.notice(bot, chat_id, text, 30)
 
 
 # ---------------------------------------------------------------------------
@@ -142,15 +144,18 @@ async def chat_rm_confirm(bot, query):
 
 @bot.on_message(filters.command("delchat") & filters.user(ADMINS))
 async def delchat_cmd(bot, message):
+    chat_id = message.chat.id
+    await ui.delete_quiet(message)
     try:
         src, dst = int(message.command[1]), int(message.command[2])
     except (IndexError, ValueError):
-        await message.reply_text("Usage: `/delchat SOURCE_ID DEST_ID`\nOr use /chats for the button flow.", quote=True)
+        await ui.notice(bot, chat_id, "Usage: `/delchat SOURCE_ID DEST_ID`\nOr use /chats for the button flow.", 15)
         return
     res = await remove_chats(src, dst)
     if res == "not found":
-        await message.reply_text(f"ℹ️ Pair not found.\n`{src}` ➜ `{dst}`", quote=True)
+        text = f"ℹ️ Pair not found.\n`{src}` ➜ `{dst}`"
     elif res:
-        await message.reply_text(f"✅ Pair removed.\n`{src}` ➜ `{dst}`", quote=True)
+        text = f"✅ Pair removed.\n`{src}` ➜ `{dst}`"
     else:
-        await message.reply_text("❌ Something went wrong while removing the pair.", quote=True)
+        text = "❌ Something went wrong while removing the pair."
+    await ui.notice(bot, chat_id, text, 20)
