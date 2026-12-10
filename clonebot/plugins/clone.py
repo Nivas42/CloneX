@@ -1,81 +1,61 @@
 # Copyright (C) 2024 @jithumon
 #
+# This is Clone.py (pro UI edition)
+#
 # This file is part of clonebot.
 
 import asyncio
-import os
 import random
 import time
-from datetime import datetime
 
-import pytz
 from pyrogram import filters
 from pyrogram.errors import (
+    ChannelInvalid,
+    ChannelPrivate,
     FileReferenceEmpty,
     FileReferenceExpired,
+    FloodWait,
     MediaEmpty,
-    ChannelInvalid,
     PeerIdInvalid,
-    ChannelPrivate,
     UserNotParticipant,
-    FloodWait
 )
+from pyrogram.types import InlineKeyboardButton as Btn
+from pyrogram.types import InlineKeyboardMarkup as Kb
+
 from __main__ import bot, user
 from clonebot import ADMINS, LOGGER
 from clonebot.db.clone_sql import (
+    clear_channels,
     count_documents,
     delete_data,
     delete_files,
+    get_channel_by_number,
+    get_channels,
+    get_custom_caption,
     get_search_results,
     save_channels,
-    get_channels,
     update_channel_progress,
-    get_channel_by_number,
-    clear_channels,
-    get_custom_caption,
 )
+from clonebot.utils import store, ui
+from clonebot.utils.control import INDEX, TASK, get_profile, get_profile_name
 
-IST = pytz.timezone("Asia/Kolkata")
-MessageCount = 0
-BOT_STATUS = "0"
-status = set(int(x) for x in (BOT_STATUS).split())
+FILES_PER_CHANNEL = 980_000
+MEDIA_TYPES = ("document", "photo", "video", "audio")
+ACCESS_ERRORS = (ChannelInvalid, PeerIdInvalid, ChannelPrivate, UserNotParticipant)
+MAX_FILE_RETRIES = 3  # a failing file is retried this many times, then reported
+PROGRESS_EVERY = 8  # seconds between progress edits (Telegram edit limits)
 
 
 # ---------------------------------------------------------------------------
-# Clone speed profile (applies to the USER session path only)
-#   SAFE  = original timings (slowest, lowest risk)
-#   FAST  = roughly 3x quicker (recommended)
-#   TURBO = quickest, relies on FloodWait retries (highest risk for the account)
-# Change it here, or set CLONE_SPEED=SAFE|FAST|TURBO in .env
-# (re-create the container after changing .env).
+# Small helpers
 # ---------------------------------------------------------------------------
-SPEED_PROFILE = os.environ.get("CLONE_SPEED", "FAST").upper()
-PROFILES = {
-    "SAFE": {
-        "per_file": (3, 8),
-        "c": (250, 300), "c_pause": (250, 500),
-        "b": (1500, 2000), "b_pause": (1000, 1200),
-        "a": (5000, 6000), "a_pause": (1500, 2000),
-        "m": (10000, 15300), "m_pause": (2000, 3000),
-    },
-    "FAST": {
-        "per_file": (1, 3),
-        "c": (400, 500), "c_pause": (60, 120),
-        "b": (2000, 2500), "b_pause": (300, 500),
-        "a": (6000, 7000), "a_pause": (600, 900),
-        "m": (12000, 15000), "m_pause": (900, 1200),
-    },
-    "TURBO": {
-        "per_file": (0.5, 1.5),
-        "c": (800, 1000), "c_pause": (30, 60),
-        "b": (3000, 4000), "b_pause": (180, 300),
-        "a": (8000, 9000), "a_pause": (300, 600),
-        "m": (15000, 20000), "m_pause": (600, 900),
-    },
-}
-if SPEED_PROFILE not in PROFILES:
-    SPEED_PROFILE = "FAST"
-P = PROFILES[SPEED_PROFILE]
+class _Halt(Exception):
+    """Stops the clone loop cleanly. outcome: stopped | access | error"""
+
+    def __init__(self, outcome, detail=""):
+        super().__init__(detail)
+        self.outcome = outcome
+        self.detail = detail
 
 
 def _rnd(rng):
@@ -85,48 +65,40 @@ def _rnd(rng):
     return random.randint(lo, hi)
 
 
-async def send_cached_with_retry(chat_id, file_id, caption, tries=10):
-    """Send with the user session and wait out FloodWait instead of dropping the file."""
-    for attempt in range(1, tries + 1):
-        try:
-            return await user.send_cached_media(
-                chat_id=chat_id, file_id=file_id, caption=caption
-            )
-        except FloodWait as e:
-            LOGGER.warning(
-                "FloodWait %ss while cloning (attempt %s/%s)", e.value, attempt, tries
-            )
-            await asyncio.sleep(e.value + 1)
-    return await user.send_cached_media(
-        chat_id=chat_id, file_id=file_id, caption=caption
-    )
+def _to_int(x):
+    try:
+        return int(x)
+    except (TypeError, ValueError):
+        return x
 
 
-def _fmt(sec):
-    sec = int(sec)
-    h, r = divmod(sec, 3600)
-    m, s = divmod(r, 60)
-    return f"{h}h {m}m {s}s" if h else f"{m}m {s}s"
+class Pacer:
+    """Anti-ban rests for the user session (replaces four nested counters)."""
 
+    ORDER = ("m", "a", "b", "c")
+    REASONS = {"m": "Long rest", "a": "Rest", "b": "Short rest", "c": "Breather"}
 
-def build_progress(done, total, start_time):
-    elapsed = max(time.time() - start_time, 1)
-    speed = done / elapsed * 60
-    pct = min(done / total * 100, 100) if total else 0
-    eta = (max(total - done, 0) / (done / elapsed)) if done else 0
-    filled = int(pct // 10)
-    bar = "█" * filled + "░" * (10 - filled)
-    return (
-        f"Cloning...\n"
-        f"Done: `{done}` / `{total}`\n"
-        f"[{bar}] `{pct:.1f}%`\n"
-        f"Speed: `{speed:.1f}` files/min\n"
-        f"Elapsed: `{_fmt(elapsed)}` | ETA: `{_fmt(eta)}`"
-    )
+    def __init__(self):
+        self.left = {k: _rnd(get_profile()[k]) for k in self.ORDER}
+
+    def tick(self):
+        for k in self.left:
+            self.left[k] -= 1
+
+    def due(self):
+        for k in self.ORDER:
+            if self.left[k] <= 0:
+                return k
+        return None
+
+    def pause_seconds(self, k):
+        return _rnd(get_profile()[k + "_pause"])
+
+    def reset(self, k):
+        self.left[k] = _rnd(get_profile()[k])
 
 
 def fit_caption(caption, limit=1024):
-    """Telegram rejects captions over 1024 characters (2048 for Premium accounts)."""
     if not caption or len(caption) <= limit:
         return caption
     LOGGER.info("Caption trimmed from %s to %s characters", len(caption), limit)
@@ -134,889 +106,533 @@ def fit_caption(caption, limit=1024):
 
 
 async def get_caption(original_caption, file_name):
-    custom_caption = await get_custom_caption()
-    if custom_caption:
-        if "{file_name}" in custom_caption:
-            return custom_caption.replace("{file_name}", file_name)
-        else:
-            return custom_caption
+    custom = await get_custom_caption()
+    if custom:
+        return custom.replace("{file_name}", file_name or "")
+    return original_caption
+
+
+async def _caption_limit():
+    if user is None:
+        return 1024
+    try:
+        me = await user.get_me()
+        return 2048 if getattr(me, "is_premium", False) else 1024
+    except Exception as e:
+        LOGGER.warning("Could not check Premium status: %s", e)
+        return 1024
+
+
+async def _with_flood(fn, tries=10):
+    """Run fn(); on FloodWait sleep and retry instead of dropping the file."""
+    for attempt in range(1, tries + 1):
+        try:
+            return await fn()
+        except FloodWait as e:
+            LOGGER.warning("FloodWait %ss (attempt %s/%s)", e.value, attempt, tries)
+            await asyncio.sleep(e.value + 1)
+    return await fn()
+
+
+# ---------------------------------------------------------------------------
+# Sending
+# ---------------------------------------------------------------------------
+async def _send_bot(chat_id, it, caption):
+    try:
+        if it.file_type in MEDIA_TYPES:
+            try:
+                await _with_flood(
+                    lambda: bot.send_cached_media(
+                        chat_id=chat_id, file_id=it.file_id, caption=caption
+                    )
+                )
+                return True
+            except (FileReferenceExpired, FileReferenceEmpty, MediaEmpty, ValueError) as e:
+                LOGGER.error("Invalid file_id %s: %s (falling back to copy)", it.file_id, e)
+        await _with_flood(
+            lambda: bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=_to_int(it.from_channel),
+                message_id=int(it.message_id),
+                caption=caption,
+            )
+        )
+        return True
+    except ACCESS_ERRORS:
+        raise
+    except Exception as e:
+        LOGGER.error("Bot send failed for %s: %s", it.message_id, e)
+        return False
+
+
+async def _refetch_and_send(chat_id, it, caption):
+    msg = await user.get_messages(_to_int(it.from_channel), int(it.message_id))
+    for kind in MEDIA_TYPES:
+        media = getattr(msg, kind, None)
+        if media is not None:
+            await _with_flood(
+                lambda: user.send_cached_media(
+                    chat_id=chat_id, file_id=media.file_id, caption=caption
+                )
+            )
+            return True
+    LOGGER.error("Message %s has no media any more (deleted at source?)", it.message_id)
+    return False
+
+
+async def _send_user(chat_id, it, caption):
+    try:
+        if it.file_type in MEDIA_TYPES:
+            try:
+                await _with_flood(
+                    lambda: user.send_cached_media(
+                        chat_id=chat_id, file_id=it.file_id, caption=caption
+                    )
+                )
+                return True
+            except (FileReferenceExpired, FileReferenceEmpty, MediaEmpty):
+                return await _refetch_and_send(chat_id, it, caption)
+        await _with_flood(
+            lambda: user.copy_message(
+                chat_id=chat_id,
+                from_chat_id=_to_int(it.from_channel),
+                message_id=int(it.message_id),
+                caption=caption,
+            )
+        )
+        return True
+    except ACCESS_ERRORS:
+        raise
+    except Exception as e:
+        LOGGER.error("User send failed for %s: %s", it.message_id, e)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Destination channels
+# ---------------------------------------------------------------------------
+async def _destination(overall):
+    row = await get_channel_by_number(overall // FILES_PER_CHANNEL + 1)
+    if row is None:
+        rows = await get_channels()
+        if not rows:
+            raise _Halt("error", "No destination channels saved. Use /clone again.")
+        row = rows[0]
+    try:
+        return int(row.channel_id), row
+    except (TypeError, ValueError):
+        raise _Halt("error", f"Invalid channel ID: {row.channel_id}")
+
+
+# ---------------------------------------------------------------------------
+# The clone loop
+# ---------------------------------------------------------------------------
+async def run_clone(panel_msg, resume_count=0):
+    t = TASK  # whoever launches this coroutine calls TASK.start() first
+    panel = ui.Panel(panel_msg, interval=PROGRESS_EVERY)
+    t.panel = panel
+    pacer = Pacer()
+    caption_limit = await _caption_limit()
+    fail_counts, failed_ids, announced = {}, [], set()
+    outcome, detail = "done", ""
+
+    async def render(force=False):
+        await panel.show(ui.clone_card(t, get_profile_name()), ui.task_kb(t), force=force)
+
+    async def nap(kind):
+        secs = pacer.pause_seconds(kind)
+        t.sleep_reason = Pacer.REASONS[kind]
+        t.wake_at = time.time() + secs
+        t.mark("sleeping")
+        LOGGER.info("%s: sleeping %ss after %s files", t.sleep_reason, int(secs), t.overall)
+        while not t.stop_requested and t.wake_at - time.time() > 0:
+            await render()
+            await t.sleep(min(t.wake_at - time.time(), PROGRESS_EVERY))
+        t.mark("running")
+        pacer.reset(kind)
+        if t.stop_requested:
+            raise _Halt("stopped")
+
+    try:
+        await render(force=True)
+        while await count_documents() != 0:
+            batch = list(await get_search_results())
+            if not batch:
+                break
+            for it in batch:
+                await t.checkpoint()
+                if t.stop_requested:
+                    raise _Halt("stopped")
+
+                dst, ch = await _destination(t.overall)
+                t.channel_label = f"{ch.channel_number} · {ch.channel_id}"
+                if t.overall and t.overall % FILES_PER_CHANNEL == 0 and ch.channel_number not in announced:
+                    announced.add(ch.channel_number)
+                    await bot.send_message(
+                        panel_msg.chat.id,
+                        f"🔀 Reached `{num_fmt(t.overall)}` files. Switching to channel "
+                        f"`{ch.channel_number}` (`{ch.channel_id}`).",
+                    )
+
+                is_user = it.worker != "bot"
+                if is_user and user is None:
+                    raise _Halt("error", "User session is not configured.")
+
+                caption = await get_caption(it.caption, it.file_name)
+                caption = fit_caption(caption, caption_limit if is_user else 1024)
+
+                if is_user:
+                    due = pacer.due()
+                    if due:
+                        await nap(due)
+
+                try:
+                    ok = await (_send_user if is_user else _send_bot)(dst, it, caption)
+                except ACCESS_ERRORS as e:
+                    raise _Halt("access", f"{type(e).__name__} while sending to {dst}")
+
+                if not ok:
+                    key = (it.file_id, it.message_id)
+                    fail_counts[key] = fail_counts.get(key, 0) + 1
+                    if fail_counts[key] < MAX_FILE_RETRIES:
+                        LOGGER.warning(
+                            "Message %s failed (attempt %s/%s), will retry",
+                            it.message_id, fail_counts[key], MAX_FILE_RETRIES,
+                        )
+                        if await t.sleep(3):
+                            raise _Halt("stopped")
+                        continue
+                    failed_ids.append(it.message_id)
+                    t.failed += 1
+                    LOGGER.error("Giving up on message %s", it.message_id)
+                else:
+                    t.last_ok = ui.now_ist()
+                    LOGGER.info("Cloned %s | %s | %s", it.message_id, it.file_type, it.file_name)
+
+                await delete_data(it.file_id, it.from_channel, it.message_id)
+                t.processed += 1
+                done_ch = await get_channel_by_number((t.overall - 1) // FILES_PER_CHANNEL + 1)
+                if done_ch:
+                    await update_channel_progress(done_ch.channel_id, 1)
+
+                if is_user:
+                    pacer.tick()
+                    gap = round(_rnd(get_profile()["per_file"]), 1)
+                else:
+                    gap = 1
+                await render()
+                if await t.sleep(gap):
+                    raise _Halt("stopped")
+    except _Halt as h:
+        outcome, detail = h.outcome, h.detail
+    except Exception as e:
+        LOGGER.exception("Clone crashed")
+        outcome, detail = "error", f"{type(e).__name__}: {e}"
+    finally:
+        per_channel = []
+        try:
+            rows = await get_channels() or []
+            per_channel = [(c.channel_number, c.channel_id, c.processed_files) for c in rows]
+            if outcome == "done":
+                await clear_channels()
+                LOGGER.info("Clone complete, channels cleared from database")
+        except Exception as e:
+            LOGGER.error("Final DB step failed: %s", e)
+        await panel.show(
+            ui.clone_final_card(outcome, t, detail, per_channel),
+            ui.clone_final_kb(outcome),
+            force=True,
+        )
+        if failed_ids:
+            ids = ", ".join(str(i) for i in failed_ids[:100])
+            try:
+                await bot.send_message(
+                    panel_msg.chat.id,
+                    f"⚠️ **{len(failed_ids)} file(s) could not be cloned.**\n"
+                    f"Source message IDs:\n`{ids}`",
+                )
+            except Exception as e:
+                LOGGER.error(e)
+        t.finish()
+
+
+def num_fmt(n):
+    return ui.num(n)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+def _dest_label():
+    ids = store.get_destinations()
+    if not ids:
+        return "not set"
+    return ids[0] + (f" (+{len(ids) - 1} more)" if len(ids) > 1 else "")
+
+
+async def _dashboard():
+    if TASK.running:
+        return ui.clone_card(TASK, get_profile_name()), ui.task_kb(TASK)
+
+    total = await count_documents()
+    channels = await get_channels() or []
+    pending = sum(c.pending_files for c in channels)
+    processed = sum(c.processed_files for c in channels)
+    lines = [
+        "🚀 **Clone Center**",
+        ui.LINE,
+        f"📌 State: {ui.BADGES[TASK.state]}",
+        ui.row("📦", "Files in database", ui.num(total)),
+        ui.row("🎚", "Speed profile", get_profile_name()),
+        ui.row("🎯", "Default destination", _dest_label()),
+    ]
+    if channels:
+        lines += ["", f"📡 **Saved channels** · done `{ui.num(processed)}` · pending `{ui.num(pending)}`"]
+        for c in channels[:6]:
+            lines.append(
+                f"`#{c.channel_number}` `{c.channel_id}` · "
+                f"`{ui.num(c.processed_files)}` done / `{ui.num(c.pending_files)}` left"
+            )
+    rows = []
+    if pending > 0:
+        rows.append([Btn("▶️ Resume", callback_data="clone_resume"), Btn("🗑 Clear DB", callback_data="db_clear_ask")])
+    elif total > 0:
+        rows.append([Btn("🚀 Start Clone", callback_data="clone_new"), Btn("🗑 Clear DB", callback_data="db_clear_ask")])
     else:
-        return original_caption
+        lines += ["", "📭 Nothing indexed yet. Index a channel first."]
+        rows.append([Btn("🔍 Index Channel", callback_data="idx_start")])
+    rows.append([Btn("🔄 Refresh", callback_data="clone_open"), Btn("🏠 Menu", callback_data="start_cb")])
+    return "\n".join(lines), Kb(rows)
 
 
-@bot.on_message(filters.command("status") & filters.user(ADMINS))
-async def count(bot, message):
-    if 1 in status:
-        await message.reply_text("Currently Bot is forwarding messages.")
-    if 2 in status:
-        await message.reply_text("Now Bot is Sleeping")
-    if 1 not in status and 2 not in status:
-        await message.reply_text("Bot is Idle now, You can start a task.")
+@bot.on_message(filters.command(["status", "channels"]) & filters.user(ADMINS))
+async def status_cmd(bot, message):
+    """Shows what the bot is doing. Live panels jump to the bottom of the chat."""
+    chat_id = message.chat.id
+    await ui.delete_quiet(message)  # keep the chat clean
+    busy = False
+    if INDEX.running:
+        busy = True
+        await ui.relocate(INDEX.panel, bot, chat_id, ui.index_card_live(INDEX), ui.index_kb())
+    if TASK.running:
+        busy = True
+        await ui.relocate(
+            TASK.panel, bot, chat_id, ui.clone_card(TASK, get_profile_name()), ui.task_kb(TASK)
+        )
+    if not busy:  # idle: show the overview and remove it after 5 minutes
+        text, kb = await _dashboard()
+        msg = await bot.send_message(
+            chat_id,
+            text + "\n\n⏳ This message disappears in 5 minutes.",
+            reply_markup=ui.with_close(kb),
+            link_preview_options=ui.NO_PREVIEW,
+        )
+        ui.schedule_delete(msg, 300)
+
+
+@bot.on_callback_query(filters.regex("^clone_open$") & filters.user(ADMINS))
+async def clone_open(bot, query):
+    await query.answer()
+    text, kb = await _dashboard()
+    await ui.safe_edit(query.message, text, kb)
 
 
 @bot.on_message(filters.command("total") & filters.user(ADMINS))
-async def total(bot, message):
-    msg = await message.reply("Counting total messages in DB...", quote=True)
+async def total_cmd(bot, message):
     try:
-        total = await count_documents()
-        await msg.edit(f"Total Files/Messages: {total}")
+        await message.reply_text(f"📦 Files in database: `{ui.num(await count_documents())}`", quote=True)
     except Exception as e:
         LOGGER.error(e)
-        await msg.edit(f"Error: {e}")
+        await message.reply_text(f"❌ Error: `{e}`", quote=True)
 
 
-@bot.on_message(filters.command("channels") & filters.user(ADMINS))
-async def channel_status(bot, message):
-    msg = await message.reply("Checking channel status...", quote=True)
+# ---------------------------------------------------------------------------
+# Start / resume flow
+# ---------------------------------------------------------------------------
+async def start_clone_flow(chat_id, user_id):
+    """Uses the saved default destination; only asks if none (or too few) are saved."""
+    if TASK.running:
+        await ui.notice(bot, chat_id, "⚠️ A clone task is already running. Send /status to see it.")
+        return
+
+    channels = await get_channels() or []
+    if sum(c.pending_files for c in channels) > 0:
+        text, kb = await _dashboard()
+        await ui.notice(bot, chat_id, "⚠️ **An unfinished task exists.**\n\n" + text, 120, kb)
+        return
+    if channels:
+        await clear_channels()
+
+    total = await count_documents()
+    if total == 0:
+        await ui.notice(
+            bot, chat_id, "📭 **Nothing to clone.** The database is empty.", 60,
+            Kb([[Btn("🔍 Index Channel", callback_data="idx_start")]]),
+        )
+        return
+
+    needed = -(-total // FILES_PER_CHANNEL)
+    ids = store.get_destinations()[:needed]
+    asked = False
+    for i in range(len(ids) + 1, needed + 1):
+        nxt = await ui.ask_int(
+            bot, chat_id, user_id,
+            f"🎯 **Destination channel {i} of {needed}**\n\n"
+            f"📦 Files indexed: `{ui.num(total)}`\n"
+            "Send the destination channel ID (`-100…`).\n"
+            "It is saved as your default, so you won't be asked again. "
+            "Change it anytime with /setdest.",
+            prefix="-100",
+        )
+        if nxt is None:
+            return
+        ids.append(nxt)
+        asked = True
+    if asked:
+        store.set_destinations(ids)
+
+    data = []
+    for i, cid in enumerate(ids, 1):
+        pend = min(FILES_PER_CHANNEL, total - (i - 1) * FILES_PER_CHANNEL)
+        if pend > 0:
+            data.append(
+                {"channel_id": cid, "channel_number": i, "pending_files": pend,
+                 "processed_files": 0, "status": "pending"}
+            )
+    await clear_channels()
+    await save_channels(data)
+    LOGGER.info("Saved %s destination channel(s)", len(data))
+
+    TASK.start(total=total, base=0)  # claim the slot before any await
     try:
-        channels = await get_channels()
-        if channels:
-            status_text = "📊 **Channel Status:**\n\n"
-            for channel in channels:
-                status_text += (
-                    f"Channel {channel.channel_number} ({channel.channel_id}):\n"
-                )
-                status_text += f"  • Pending: {channel.pending_files:,}\n"
-                status_text += f"  • Processed: {channel.processed_files:,}\n"
-                status_text += f"  • Status: {channel.status}\n\n"
-            await msg.edit(status_text)
-        else:
-            await msg.edit("No active channels found.")
-    except Exception as e:
-        LOGGER.error(e)
-        await msg.edit(f"Error: {e}")
-
-
-@bot.on_message(filters.command("cleardb") & filters.user(ADMINS))
-async def clrdb(bot, message):
-    msg = await message.reply("Clearing files from DB...", quote=True)
-    try:
-        drop = await delete_files()
-        cdrop = await clear_channels()
-        if drop and cdrop:
-            LOGGER.info("Cleared DB")
-            await msg.edit("Cleared DB")
-        elif drop:
-            LOGGER.error("Error clearing files DB")
-            await msg.edit("Error clearing files DB")
-        elif cdrop:
-            LOGGER.error("Error clearing channels DB")
-            await msg.edit("Error clearing channels DB")
-        else:
-            LOGGER.error("Error clearing files and channels DB")
-            await msg.edit("Error clearing files and channels DB")
-    except Exception as e:
-        LOGGER.error(e)
-        await msg.edit(f"Error: {e}")
+        msg = await bot.send_message(chat_id, "🚀 Starting clone…", link_preview_options=ui.NO_PREVIEW)
+    except Exception:
+        TASK.finish()
+        raise
+    TASK.task = asyncio.create_task(run_clone(msg))
 
 
 @bot.on_message(filters.command("clone") & filters.user(ADMINS))
-async def forward(bot, message):
-    user_id = message.from_user.id
+async def clone_cmd(bot, message):
+    await start_clone_flow(message.chat.id, message.from_user.id)
 
-    existing_channels = await get_channels()
-    if existing_channels:
-        total_processed = sum(channel.processed_files for channel in existing_channels)
-        total_pending = sum(channel.pending_files for channel in existing_channels)
 
-        if total_pending > 0:
-            pending_text = "⚠️ **Existing Clone Task Found!**\n\n"
-            pending_text += "📊 **Task Status:**\n"
-            pending_text += f"✅ Already processed: {total_processed:,} files\n"
-            pending_text += f"⏳ Still pending: {total_pending:,} files\n\n"
-            pending_text += "📋 **Channel Distribution:**\n\n"
-
-            for channel in existing_channels:
-                if channel.pending_files > 0:
-                    pending_text += (
-                        f"Channel {channel.channel_number} ({channel.channel_id}):\n"
-                    )
-                    pending_text += f"  • Processed: {channel.processed_files:,}\n"
-                    pending_text += f"  • Pending: {channel.pending_files:,}\n\n"
-
-            pending_text += "🔄 **Options:**\n"
-            pending_text += "• Use `/reclone` to resume this task\n"
-            pending_text += "• Use `/cleardb` to clear database and start fresh\n\n"
-            pending_text += "❌ Cannot start new clone while existing task is pending!"
-
-            await message.reply_text(pending_text, quote=True)
-            return
-        else:
-            await clear_channels()
-            LOGGER.info("Cleared completed clone task from database")
-
-    await message.reply_text(
-        "Send me ID of the channel you want to clone the files/messages to",
-        quote=True,
-    )
-    try:
-        chat = await bot.listen_message(
-            chat_id=user_id, filters=filters.text, timeout=300
-        )
-    except TimeoutError:
-        await chat.edit_text(
-            "Error!!\n\nRequest timed out.\nRestart by using /clone",
-        )
-        return
-
-    total_files = await count_documents()
-    files_per_channel = 980000
-    total_channels_needed = (total_files + files_per_channel - 1) // files_per_channel
-
-    await clear_channels()
-
-    channel_data_list = []
-    channel_ids = [chat.text]
-
-    if total_channels_needed > 1:
-        await message.reply_text(
-            f"📊 Total files: {total_files:,}\n"
-            f"📁 Files per channel: {files_per_channel:,}\n"
-            f"📢 Total channels needed: {total_channels_needed}\n\n"
-            f"You've provided Channel 1 ID: {chat.text}\n"
-            f"Please send the remaining {total_channels_needed - 1} channel IDs one by one:",
-            quote=True,
-        )
-
-        for i in range(2, total_channels_needed + 1):
-            await message.reply_text(f"Send Channel {i} ID:", quote=True)
-            try:
-                chat_response = await bot.listen_message(
-                    chat_id=user_id, filters=filters.text, timeout=300
-                )
-                channel_ids.append(chat_response.text)
-                await message.reply_text(
-                    f"✅ Channel {i} ID received: {chat_response.text}", quote=True
-                )
-            except TimeoutError:
-                await message.reply_text(
-                    "Error!!\n\nRequest timed out.\nRestart by using /clone",
-                )
-                return
-
-        distribution_text = "📋 **Channel Distribution:**\n\n"
-        for i, ch_id in enumerate(channel_ids, 1):
-            start_file = (i - 1) * files_per_channel + 1
-            end_file = min(i * files_per_channel, total_files)
-            distribution_text += (
-                f"Channel {i} ({ch_id}): Files {start_file:,} - {end_file:,}\n"
-            )
-
-        await message.reply_text(distribution_text, quote=True)
-
-    for i, ch_id in enumerate(channel_ids, 1):
-        pending_files = min(
-            files_per_channel, total_files - (i - 1) * files_per_channel
-        )
-        if pending_files > 0:
-            channel_data_list.append(
-                {
-                    "channel_id": ch_id,
-                    "channel_number": i,
-                    "pending_files": pending_files,
-                    "processed_files": 0,
-                    "status": "pending",
-                }
-            )
-
-    await save_channels(channel_data_list)
-    LOGGER.info(f"Saved {len(channel_data_list)} channels to database")
-
-    await start_forwarding_process(bot, message, files_per_channel, user_id=user_id)
+@bot.on_callback_query(filters.regex("^clone_new$") & filters.user(ADMINS))
+async def clone_new(bot, query):
+    await query.answer()
+    chat_id = query.message.chat.id
+    await ui.delete_quiet(query.message)  # the old card goes away, the clone card appears
+    await start_clone_flow(chat_id, query.from_user.id)
 
 
 @bot.on_message(filters.command("reclone") & filters.user(ADMINS))
-async def reclone(bot, message):
-    user_id = message.from_user.id
-    channels = await get_channels()
-    if not channels:
-        await message.reply_text(
-            "❌ No saved channels found!\n\n"
-            "Use /clone to start a new clone process or ensure channels are saved in database.",
-            quote=True,
-        )
+async def reclone_cmd(bot, message):
+    channels = await get_channels() or []
+    if not channels or await count_documents() == 0:
+        await message.reply_text("❌ Nothing to resume. Use /clone to start a new task.", quote=True)
         return
+    text, kb = await _dashboard()
+    await message.reply_text(text, quote=True, reply_markup=ui.with_close(kb))
 
-    total_files = await count_documents()
-    if total_files == 0:
-        await message.reply_text(
-            "❌ No files found in database!\n\n"
-            "Nothing to clone. Use /clone to start a new process.",
-            quote=True,
-        )
+
+@bot.on_callback_query(filters.regex("^clone_(go|resume)$") & filters.user(ADMINS))
+async def clone_go(bot, query):
+    if TASK.running:
+        await query.answer("A task is already running.", show_alert=True)
         return
-
-    total_processed = sum(channel.processed_files for channel in channels)
-    remaining_files = total_files - total_processed
-
-    if remaining_files <= 0:
-        await message.reply_text(
-            "✅ All files have already been processed!\n\n"
-            "Clone process appears to be complete. Use /clone to start a new process.",
-            quote=True,
-        )
+    channels = await get_channels() or []
+    if not channels or await count_documents() == 0:
+        await query.answer("Nothing to run. Use /clone first.", show_alert=True)
         return
-
-    resume_text = "🔄 **Resuming Clone Process**\n\n"
-    resume_text += f"📊 Total files in DB: {total_files:,}\n"
-    resume_text += f"✅ Already processed: {total_processed:,}\n"
-    resume_text += f"⏳ Remaining files: {remaining_files:,}\n\n"
-    resume_text += "📋 **Channel Status:**\n\n"
-
-    for channel in channels:
-        resume_text += f"Channel {channel.channel_number} ({channel.channel_id}):\n"
-        resume_text += f"  • Processed: {channel.processed_files:,}\n"
-        resume_text += f"  • Pending: {channel.pending_files:,}\n\n"
-
-    await message.reply_text(resume_text, quote=True)
-
-    files_per_channel = 980000
-
-    await start_forwarding_process(
-        bot,
-        message,
-        files_per_channel,
-        resume=True,
-        resume_count=total_processed,
-        user_id=user_id,
-    )
-
-
-async def start_forwarding_process(
-    bot, message, files_per_channel, resume=False, resume_count=0, user_id=None
-):
-    if user_id is None:
-        user_id = message.from_user.id
-
-    if 1 in status:
-        await message.reply_text("A task is already running.")
-        return
-    if 2 in status:
-        await message.reply_text("Sleeping the engine for avoiding ban.")
-        return
-
-    if resume:
-        strt_fwd = await message.reply_text(
-            text=f"🔄 Resuming Clone Process\nStarting from message {resume_count + 1:,}",
-            quote=True,
-        )
-    else:
-        strt_fwd = await message.reply_text(text="🚀 Started Clone Process", quote=True)
-
-    global MessageCount
-    if resume:
-        MessageCount = resume_count
-
-    mcount = _rnd(P["m"])
-    acount = _rnd(P["a"])
-    bcount = _rnd(P["b"])
-    ccount = _rnd(P["c"])
-
-    # Progress tracking (files still to clone in this run)
-    clone_total = await count_documents()
-    clone_start = time.time()
-    clone_base = MessageCount
-    last_edit = 0
-
-    # Files that fail are kept in the database and retried; after this many
-    # attempts they are dropped and listed at the end instead of vanishing silently.
-    fail_counts = {}
-    failed_files = []
-    MAX_FILE_RETRIES = 3
-
-    caption_limit = 1024
+    resumed = sum(c.processed_files for c in channels)
+    await query.answer("Starting…")
+    chat_id = query.message.chat.id
+    TASK.start(total=await count_documents(), base=resumed)  # claim the slot first
+    await ui.delete_quiet(query.message)  # may be a self-deleting /status message
     try:
-        me = await user.get_me()
-        if getattr(me, "is_premium", False):
-            caption_limit = 2048
-    except Exception as e:
-        LOGGER.warning("Could not check Premium status: %s", e)
-
-    while await count_documents() != 0:
-        data = await get_search_results()
-        for msg in data:
-            channel = msg.from_channel
-            file_id = msg.file_id
-            message_id = int(msg.message_id)
-            worker = msg.worker
-            original_caption = msg.caption
-            file_type = msg.file_type
-            file_name = msg.file_name
-            
-            caption = await get_caption(original_caption, file_name)
-            caption = fit_caption(caption, 1024 if worker == "bot" else caption_limit)
-
-            current_channel_num = MessageCount // files_per_channel + 1
-            current_channel = await get_channel_by_number(current_channel_num)
-            if current_channel:
-                try:
-                    chat_id = int(current_channel.channel_id)
-                except Exception as e:
-                    LOGGER.error(f"Wrong channel ID: {e}")
-                    await message.reply_text("❌ Wrong channel ID", quote=True)
-                    return
-
-                if MessageCount > 0 and MessageCount % files_per_channel == 0:
-                    next_channel = await get_channel_by_number(current_channel_num + 1)
-                    if next_channel:
-                        await message.reply_text(
-                            f"✅ Reached {MessageCount:,} messages!\nSwitching to Channel {next_channel.channel_number}: {next_channel.channel_id}",
-                            quote=True,
-                        )
-            else:
-                channels = await get_channels()
-                if channels:
-                    chat_id = int(channels[0].channel_id)
-                else:
-                    await message.reply_text(
-                        "❌ No channels found in database!\nUse /clone to start a new process.",
-                        quote=True,
-                    )
-                    return
-
-            if worker == "bot":
-                sent_ok = False
-                try:
-                    if file_type in ("document", "photo", "video", "audio"):
-                        try:
-                            mess = await bot.send_cached_media(
-                                chat_id=chat_id, file_id=file_id, caption=caption
-                            )
-                            sent_ok = True
-                        except (
-                            FileReferenceExpired,
-                            FileReferenceEmpty,
-                            MediaEmpty,
-                            ValueError,
-                        ) as e:
-                            LOGGER.error(f"Invalid file_id {file_id}: {e}")
-                            try:
-                                mess = await bot.copy_message(
-                                    chat_id=chat_id,
-                                    from_chat_id=channel,
-                                    caption=caption,
-                                    message_id=message_id,
-                                )
-                                sent_ok = True
-                            except Exception as e:
-                                LOGGER.error(f"Error: {e}")
-                    else:
-                        await bot.copy_message(
-                            chat_id=chat_id,
-                            from_chat_id=channel,
-                            caption=caption,
-                            message_id=message_id,
-                        )
-                        sent_ok = True
-                except (
-                    ChannelInvalid,
-                    PeerIdInvalid,
-                    ChannelPrivate,
-                    UserNotParticipant,
-                ) as e:
-                    LOGGER.error(f"Channel access error for chat_id {chat_id}: {e}")
-                    try:
-                        status.remove(1)
-                    except Exception:
-                        pass
-                    try:
-                        status.remove(2)
-                    except Exception:
-                        pass
-                    
-                    current_channel_num = MessageCount // files_per_channel + 1
-                    current_channel = await get_channel_by_number(current_channel_num)
-                    channel_info = f"Channel {current_channel.channel_number} ({current_channel.channel_id})" if current_channel else f"Channel {chat_id}"
-                    
-                    error_text = "❌ **Channel Access Error!**\n\n"
-                    error_text += f"🚫 Cannot access {channel_info}\n\n"
-                    error_text += f"**Error: {e}**\n\n"
-                    error_text += "📊 **Progress saved:**\n"
-                    error_text += f"• Processed: {MessageCount:,} messages\n"
-                    error_text += f"• Stopped at: {channel_info}\n\n"
-                    error_text += "🔧 **To resume:**\n"
-                    error_text += "1. Fix channel access issues\n"
-                    error_text += "2. Use `/reclone` to continue from where stopped\n\n"
-                    error_text += "⚠️ **Clone process stopped!**"
-                    
-                    await message.reply_text(error_text, quote=True)
-                    await strt_fwd.edit(f"❌ Clone stopped due to channel access error: {channel_info}")
-                    return
-                    await asyncio.sleep(1)
-                    try:
-                        status.add(1)
-                    except Exception:
-                        pass
-                    try:
-                        status.remove(2)
-                    except Exception:
-                        pass
-                except FloodWait as e:
-                    LOGGER.warning(f"Floodwait of {e} sec")
-                    await asyncio.sleep(e.value)
-                    if file_type in ("document", "photo", "video", "audio"):
-                        try:
-                            mess = await bot.send_cached_media(
-                                chat_id=chat_id, file_id=file_id, caption=caption
-                            )
-                        except (
-                            FileReferenceExpired,
-                            FileReferenceEmpty,
-                            MediaEmpty,
-                            ValueError,
-                        ) as e:
-                            LOGGER.error(
-                                f"Invalid file_id {file_id} after FloodWait: {e}"
-                            )
-                            continue
-                    else:
-                        await bot.copy_message(
-                            chat_id=chat_id,
-                            from_chat_id=channel,
-                            caption=caption,
-                            message_id=message_id,
-                        )
-                    sent_ok = True
-                    await asyncio.sleep(1)
-                except Exception as e:
-                    LOGGER.error(f"Unexpected error: {e}")
-                if not sent_ok:
-                    fkey = (file_id, message_id)
-                    fail_counts[fkey] = fail_counts.get(fkey, 0) + 1
-                    if fail_counts[fkey] < MAX_FILE_RETRIES:
-                        LOGGER.warning(
-                            "Message %s (%s) failed (attempt %s/%s), will retry later",
-                            message_id,
-                            file_name,
-                            fail_counts[fkey],
-                            MAX_FILE_RETRIES,
-                        )
-                        await asyncio.sleep(3)
-                        continue
-                    failed_files.append(message_id)
-                    LOGGER.error(
-                        "Giving up on message %s (%s) after %s attempts",
-                        message_id,
-                        file_name,
-                        MAX_FILE_RETRIES,
-                    )
-                else:
-                    LOGGER.info("Cloned message %s | %s | %s", message_id, file_type, file_name)
-                await delete_data(file_id, channel, message_id)
-                await asyncio.sleep(1)
-                MessageCount += 1
-
-                current_channel_num = (MessageCount - 1) // files_per_channel + 1
-                current_channel = await get_channel_by_number(current_channel_num)
-                if current_channel:
-                    await update_channel_progress(current_channel.channel_id, 1)
-                try:
-                    datetime_ist = datetime.now(IST)
-                    ISTIME = datetime_ist.strftime("%I:%M:%S %p - %d %B %Y")
-                    if MessageCount % 100 == 0:
-                        current_channel_num = MessageCount // files_per_channel + 1
-                        current_channel = await get_channel_by_number(
-                            current_channel_num
-                        )
-                        if current_channel:
-                            channel_info = f"{current_channel.channel_number} ({current_channel.channel_id})"
-                            pending_info = f"Pending: {current_channel.pending_files:,}"
-                        else:
-                            channel_info = "Unknown"
-                            pending_info = "Pending: N/A"
-
-                        await strt_fwd.edit(
-                            text=f"Total Forwarded : `{MessageCount}`\nForwarded Using: Bot\nCurrent Channel: {channel_info}\n{pending_info}\nLast Forwarded at {ISTIME}"
-                        )
-                    LOGGER.info(
-                        "Total Forwarded : %s, Forwarded Using: Bot, Last Forwarded at %s",
-                        MessageCount,
-                        ISTIME,
-                    )
-                except Exception as e:
-                    LOGGER.error(e)
-                    await message.reply_text(f"Error:\n{e}")
-            elif worker == "user":
-                channel = int(channel)
-                if mcount:
-                    if acount:
-                        if bcount:
-                            if ccount:
-                                sent_ok = False
-                                try:
-                                    if file_type in ("document", "photo", "video", "audio"):
-                                        try:
-                                            await send_cached_with_retry(chat_id, file_id, caption)
-                                            sent_ok = True
-                                        except (
-                                            FileReferenceExpired,
-                                            FileReferenceEmpty,
-                                            MediaEmpty,
-                                        ):
-                                            try:
-                                                sent_ok = await send_user_message(
-                                                    message,
-                                                    channel,
-                                                    message_id,
-                                                    file_type,
-                                                    chat_id,
-                                                    caption,
-                                                    user_id,
-                                                )
-                                            except (
-                                                ChannelInvalid,
-                                                PeerIdInvalid,
-                                                ChannelPrivate,
-                                                UserNotParticipant,
-                                            ) as e:
-                                                raise e
-                                        except Exception as e:
-                                            LOGGER.error(e)
-                                            await message.reply_text(f"Error:\n{e}")
-                                    else:
-                                        try:
-                                            await user.copy_message(
-                                                chat_id=chat_id,
-                                                from_chat_id=channel,
-                                                caption=caption,
-                                                message_id=message_id,
-                                            )
-                                            sent_ok = True
-                                        except Exception as e:
-                                            LOGGER.error(e)
-                                            await message.reply_text(f"Error:\n{e}")
-                                except (
-                                    ChannelInvalid,
-                                    PeerIdInvalid,
-                                    ChannelPrivate,
-                                    UserNotParticipant,
-                                ) as e:
-                                    LOGGER.error(f"Channel access error for chat_id {chat_id}: {e}")
-                                    try:
-                                        status.remove(1)
-                                    except Exception:
-                                        pass
-                                    try:
-                                        status.remove(2)
-                                    except Exception:
-                                        pass
-                                    
-                                    current_channel_num = MessageCount // files_per_channel + 1
-                                    current_channel = await get_channel_by_number(current_channel_num)
-                                    channel_info = f"Channel {current_channel.channel_number} ({current_channel.channel_id})" if current_channel else f"Channel {chat_id}"
-                                    
-                                    error_text = "❌ **Channel Access Error!**\n\n"
-                                    error_text += f"🚫 Cannot access {channel_info}\n\n"
-                                    error_text += f"**Error: {e}**\n\n"
-                                    error_text += "📊 **Progress saved:**\n"
-                                    error_text += f"• Processed: {MessageCount:,} messages\n"
-                                    error_text += f"• Stopped at: {channel_info}\n\n"
-                                    error_text += "🔧 **To resume:**\n"
-                                    error_text += "1. Fix channel access issues\n"
-                                    error_text += "2. Use `/reclone` to continue from where stopped\n\n"
-                                    error_text += "⚠️ **Clone process stopped!**"
-                                    
-                                    await message.reply_text(error_text, quote=True)
-                                    await strt_fwd.edit(f"❌ Clone stopped due to channel access error: {channel_info}")
-                                    return
-                                if not sent_ok:
-                                    fkey = (file_id, message_id)
-                                    fail_counts[fkey] = fail_counts.get(fkey, 0) + 1
-                                    if fail_counts[fkey] < MAX_FILE_RETRIES:
-                                        LOGGER.warning(
-                                            "Message %s failed (attempt %s/%s), will retry later",
-                                            message_id,
-                                            fail_counts[fkey],
-                                            MAX_FILE_RETRIES,
-                                        )
-                                        await asyncio.sleep(3)
-                                        continue
-                                    failed_files.append(message_id)
-                                    LOGGER.error(
-                                        "Giving up on message %s after %s attempts",
-                                        message_id,
-                                        MAX_FILE_RETRIES,
-                                    )
-                                if sent_ok:
-                                    LOGGER.info("Cloned message %s | %s | %s", message_id, file_type, file_name)
-                                await delete_data(file_id, channel, message_id)
-                                try:
-                                    status.add(1)
-                                except Exception:
-                                    pass
-                                try:
-                                    status.remove(2)
-                                except Exception:
-                                    pass
-
-                                mcount -= 1
-                                ccount -= 1
-                                acount -= 1
-                                bcount -= 1
-                                MessageCount += 1
-
-                                current_channel_num = (
-                                    MessageCount - 1
-                                ) // files_per_channel + 1
-                                current_channel = await get_channel_by_number(
-                                    current_channel_num
-                                )
-                                if current_channel:
-                                    await update_channel_progress(
-                                        current_channel.channel_id, 1
-                                    )
-                                mainsleep = round(_rnd(P["per_file"]), 1)
-                                try:
-                                    datetime_ist = datetime.now(IST)
-                                    ISTIME = datetime_ist.strftime(
-                                        "%I:%M:%S %p - %d %B %Y"
-                                    )
-                                    if time.time() - last_edit >= 15:
-                                        last_edit = time.time()
-                                        current_channel_num = (
-                                            MessageCount // files_per_channel + 1
-                                        )
-                                        current_channel = await get_channel_by_number(
-                                            current_channel_num
-                                        )
-                                        if current_channel:
-                                            channel_info = f"{current_channel.channel_number} ({current_channel.channel_id})"
-                                            pending_info = f"Pending: {current_channel.pending_files:,}"
-                                        else:
-                                            channel_info = "Unknown"
-                                            pending_info = "Pending: N/A"
-
-                                        await strt_fwd.edit(
-                                            text=build_progress(
-                                                MessageCount - clone_base,
-                                                clone_total,
-                                                clone_start,
-                                            )
-                                            + f"\nChannel: {channel_info}\n{pending_info}\nNext file in `{mainsleep}`s\nProfile: {SPEED_PROFILE}"
-                                        )
-                                    LOGGER.info(
-                                        "Total Forwarded : %s, Forwarded Using: User, Sleeping for %s Seconds, Last Forwarded at %s",
-                                        MessageCount,
-                                        mainsleep,
-                                        ISTIME,
-                                    )
-                                except FloodWait as e:
-                                    LOGGER.warning(f"Floodwait of {e} sec")
-                                    await asyncio.sleep(e.value)
-                                except Exception as e:
-                                    LOGGER.error(e)
-                                await asyncio.sleep(mainsleep)
-                            else:
-                                try:
-                                    status.add(2)
-                                except Exception:
-                                    pass
-                                try:
-                                    status.remove(1)
-                                except Exception:
-                                    pass
-                                csleep = _rnd(P["c_pause"])
-                                try:
-                                    datetime_ist = datetime.now(IST)
-                                    ISTIME = datetime_ist.strftime(
-                                        "%I:%M:%S %p - %d %B %Y"
-                                    )
-                                    await strt_fwd.edit(
-                                        text=f"You have send {MessageCount} messages.\nWaiting for {csleep} Seconds.\nLast Forwarded at {ISTIME}"
-                                    )
-                                    LOGGER.info(
-                                        "Total Forwarded : %s, Waiting for %s Seconds, Last Forwarded at %s",
-                                        MessageCount,
-                                        csleep,
-                                        ISTIME,
-                                    )
-                                except Exception as e:
-                                    LOGGER.error(e)
-                                    await message.reply_text(f"Error:\n{e}")
-
-                                await asyncio.sleep(csleep)
-                                ccount = _rnd(P["c"])
-                                await strt_fwd.edit(f"Starting after {csleep}")
-                                LOGGER.info("Starting after %s minutes", csleep / 60)
-                        else:
-                            try:
-                                status.add(2)
-                            except Exception:
-                                pass
-                            try:
-                                status.remove(1)
-                            except Exception:
-                                pass
-                            bsl = _rnd(P["b_pause"])
-                            try:
-                                datetime_ist = datetime.now(IST)
-                                ISTIME = datetime_ist.strftime("%I:%M:%S %p - %d %B %Y")
-                                await strt_fwd.edit(
-                                    text=f"You have send {MessageCount} messages.\nWaiting for {bsl} seconds.\nLast Forwarded at {ISTIME}"
-                                )
-                                LOGGER.info(
-                                    "Total Forwarded : %s, Waiting for %s Seconds, Last Forwarded at %s",
-                                    MessageCount,
-                                    bsl,
-                                    ISTIME,
-                                )
-                            except Exception as e:
-                                LOGGER.error(e)
-                                await message.reply_text(f"Error:\n{e}")
-
-                            await asyncio.sleep(bsl)
-                            bcount = _rnd(P["b"])
-                            await strt_fwd.edit(f"Starting after {bsl}")
-                            LOGGER.info("Starting after %s minutes", bsl / 60)
-                    else:
-                        try:
-                            status.add(2)
-                        except Exception:
-                            pass
-                        try:
-                            status.remove(1)
-                        except Exception:
-                            pass
-                        asl = _rnd(P["a_pause"])
-                        try:
-                            datetime_ist = datetime.now(IST)
-                            ISTIME = datetime_ist.strftime("%I:%M:%S %p - %d %B %Y")
-                            await strt_fwd.edit(
-                                text=f"You have send {MessageCount} messages.\nWaiting for {asl} seconds.\nLast Forwarded at {ISTIME}"
-                            )
-                            LOGGER.info(
-                                "Total Forwarded : %s, Waiting for %s Seconds, Last Forwarded at %s",
-                                MessageCount,
-                                asl,
-                                ISTIME,
-                            )
-                        except Exception as e:
-                            LOGGER.error(e)
-                            await message.reply_text(f"Error:\n{e}")
-
-                        await asyncio.sleep(asl)
-                        acount = _rnd(P["a"])
-                        await strt_fwd.edit(f"Starting after {asl}")
-                        LOGGER.info("Starting after %s minutes", asl / 60)
-                else:
-                    try:
-                        status.add(2)
-                    except Exception:
-                        pass
-                    try:
-                        status.remove(1)
-                    except Exception:
-                        pass
-                    msl = _rnd(P["m_pause"])
-                    try:
-                        datetime_ist = datetime.now(IST)
-                        ISTIME = datetime_ist.strftime("%I:%M:%S %p - %d %B %Y")
-                        await strt_fwd.edit(
-                            text=f"You have send {MessageCount} messages.\nWaiting for {msl} seconds.\nLast Forwarded at {ISTIME}"
-                        )
-                        LOGGER.info(
-                            "Total Forwarded : %s, Waiting for %s Seconds, Last Forwarded at %s",
-                            MessageCount,
-                            msl,
-                            ISTIME,
-                        )
-                    except Exception as e:
-                        LOGGER.error(e)
-                        await message.reply_text(f"Error:\n{e}")
-
-                    await asyncio.sleep(msl)
-                    mcount = _rnd(P["m"])
-                    await strt_fwd.edit(f"Starting after {msl}")
-                    LOGGER.info("Starting after %s minutes", msl / 60)
-
-    try:
-        LOGGER.info("Finished: Total Forwarded : %s", MessageCount)
-
-        channels = await get_channels()
-        if len(channels) > 1:
-            distribution_text = f"✅ Successfully Forwarded {MessageCount - len(failed_files):,} messages\n\n📊 **Final Distribution:**\n\n"
-
-            for channel in channels:
-                if channel.processed_files > 0:
-                    distribution_text += f"Channel {channel.channel_number} ({channel.channel_id}): {channel.processed_files:,} messages\n"
-
-            await strt_fwd.edit(text=distribution_text)
-        else:
-            await strt_fwd.edit(
-                text=f"✅ Successfully Forwarded {MessageCount - len(failed_files):,} messages"
-            )
-    except Exception as e:
-        LOGGER.error(e)
-        await message.reply_text(f"Error:\n{e}")
-
-    try:
-        status.remove(1)
+        msg = await bot.send_message(chat_id, "▶️ Resuming clone…", link_preview_options=ui.NO_PREVIEW)
     except Exception:
-        pass
-    try:
-        status.remove(2)
-    except Exception:
-        pass
-
-    if failed_files:
-        try:
-            ids = ", ".join(str(i) for i in failed_files[:100])
-            await message.reply_text(
-                f"⚠️ {len(failed_files)} file(s) could not be cloned.\n"
-                f"Source message IDs:\n`{ids}`",
-                quote=True,
-            )
-        except Exception as e:
-            LOGGER.error(e)
-
-    await clear_channels()
-    LOGGER.info("Cleared channels from database after clone completion")
-
-    MessageCount = 0
-
-
-async def send_user_message(
-    message, channel, message_id, file_type, chat_id, caption, user_id
-):
-    """Re-fetch the source message and send its media. Returns True on success."""
-    try:
-        fetch = await user.get_messages(channel, int(message_id))
-        LOGGER.info("Fetching file from channel.")
-        try:
-            file_idn = None
-            for kind in ("document", "photo", "video", "audio"):
-                media = getattr(fetch, kind, None)
-                if media is not None:
-                    file_idn = media.file_id
-                    break
-            if file_idn is None:
-                LOGGER.error(
-                    "Message %s has no media any more (deleted at the source?)",
-                    message_id,
-                )
-                return False
-            await send_cached_with_retry(chat_id, file_idn, caption)
-            return True
-        except (
-            ChannelInvalid,
-            PeerIdInvalid,
-            ChannelPrivate,
-            UserNotParticipant,
-        ) as e:
-            LOGGER.error(f"Channel access error in send_user_message for chat_id {chat_id}: {e}")
-            raise e
-        except Exception as e:
-            LOGGER.error(e)
-            await message.reply_text(f"Error:\n{e}")
-            return False
-    except (
-        ChannelInvalid,
-        PeerIdInvalid,
-        ChannelPrivate,
-        UserNotParticipant,
-    ):
+        TASK.finish()
         raise
+    # Runs in the background so the button press returns immediately.
+    TASK.task = asyncio.create_task(run_clone(msg))
+
+
+@bot.on_callback_query(filters.regex("^clone_cancel$") & filters.user(ADMINS))
+async def clone_cancel(bot, query):
+    await query.answer("Cancelled")
+    await clear_channels()
+    await ui.safe_edit(query.message, "🚫 Clone cancelled.", ui.back_kb())
+
+
+# ---------------------------------------------------------------------------
+# Pause / Resume / Stop buttons
+# ---------------------------------------------------------------------------
+@bot.on_callback_query(filters.regex("^ct_(pause|resume|stop|refresh)$") & filters.user(ADMINS))
+async def task_controls(bot, query):
+    if not TASK.running:
+        await query.answer("No task is running.", show_alert=True)
+        text, kb = await _dashboard()
+        await ui.safe_edit(query.message, text, kb)
+        return
+    act = query.data[3:]
+    if act == "pause":
+        TASK.pause()
+        await query.answer("Paused after the current file.")
+    elif act == "resume":
+        TASK.resume()
+        await query.answer("Resumed.")
+    elif act == "stop":
+        TASK.stop()
+        await query.answer("Stopping… progress is saved.")
+    else:
+        await query.answer("Updated")
+    await ui.safe_edit(query.message, ui.clone_card(TASK, get_profile_name()), ui.task_kb(TASK))
+
+
+# ---------------------------------------------------------------------------
+# Clear database (with confirmation)
+# ---------------------------------------------------------------------------
+async def _ask_clear(chat_msg=None, message=None):
+    text = (
+        "⚠️ **Clear the database?**\n\nThis removes every indexed file and the saved "
+        "channel plan. It cannot be undone."
+    )
+    kb = Kb([[Btn("✅ Yes, clear", callback_data="db_clear_yes"), Btn("❌ No", callback_data="clone_open")]])
+    return text, kb
+
+
+@bot.on_message(filters.command("cleardb") & filters.user(ADMINS))
+async def cleardb_cmd(bot, message):
+    if TASK.running:
+        await message.reply_text("⚠️ Stop the running task first.", quote=True)
+        return
+    text, kb = await _ask_clear()
+    await message.reply_text(text, quote=True, reply_markup=ui.with_close(kb))
+
+
+@bot.on_callback_query(filters.regex("^db_clear_ask$") & filters.user(ADMINS))
+async def cleardb_ask(bot, query):
+    await query.answer()
+    if TASK.running:
+        await query.answer("Stop the running task first.", show_alert=True)
+        return
+    text, kb = await _ask_clear()
+    await ui.safe_edit(query.message, text, kb)
+
+
+@bot.on_callback_query(filters.regex("^db_clear_yes$") & filters.user(ADMINS))
+async def cleardb_yes(bot, query):
+    if TASK.running:
+        await query.answer("Stop the running task first.", show_alert=True)
+        return
+    await query.answer("Clearing…")
+    try:
+        files_ok = await delete_files()
+        chans_ok = await clear_channels()
+        text = "✅ Database cleared." if (files_ok and chans_ok) else "⚠️ Cleared with warnings. Check /logs."
+        LOGGER.info("Database cleared (files=%s channels=%s)", files_ok, chans_ok)
     except Exception as e:
         LOGGER.error(e)
-        await message.reply_text(f"Error:\n{e}")
-        return False
+        text = f"❌ Error: `{e}`"
+    await ui.safe_edit(query.message, text, ui.back_kb())
