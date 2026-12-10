@@ -261,17 +261,20 @@ Fix any configuration errors reported, then restart the container.
 CloneX/
 ├── clonebot/
 │   ├── db/
-│   │   ├── clone_sql.py
-│   │   └── forward_sql.py
+│   │   ├── clone_sql.py        # indexed files + clone channel plan
+│   │   └── forward_sql.py      # live-forward chat pairs
 │   ├── plugins/
-│   │   ├── chats.py
-│   │   ├── clone.py
-│   │   ├── commands.py
-│   │   ├── forward.py
-│   │   └── index.py
+│   │   ├── chats.py            # chat pair manager (/chats)
+│   │   ├── clone.py            # clone engine, /clone /status /reclone
+│   │   ├── commands.py         # menu, settings, tools, prompts
+│   │   ├── forward.py          # live forwarding + statistics
+│   │   └── index.py            # channel indexing
 │   ├── utils/
 │   │   ├── constants.py
+│   │   ├── control.py          # NEW: task state, pause/stop, speed profiles
 │   │   ├── file_support.py
+│   │   ├── store.py            # NEW: permanent settings (default destination)
+│   │   ├── ui.py               # NEW: cards, buttons, panels, prompts
 │   │   └── util_support.py
 │   ├── __init__.py
 │   └── __main__.py
