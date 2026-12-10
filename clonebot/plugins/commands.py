@@ -12,6 +12,7 @@ import time
 
 from psutil import cpu_percent, disk_usage, virtual_memory
 from pyrogram import filters
+from pyrogram.enums import ChatType
 from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Kb
 
@@ -42,8 +43,16 @@ MENU_EFFECT_ID = 5046509860389126442
 # ---------------------------------------------------------------------------
 @bot.on_callback_query(filters.regex(r"^close_msg$"))
 async def close_msg(bot, query):
+    """Deletes the panel AND the command that requested it (private chats)."""
     await query.answer()
-    await ui.delete_quiet(query.message)
+    msg = query.message
+    request_id = ui.request_id_of(msg)
+    await ui.delete_quiet(msg)
+    if request_id and msg.chat.type == ChatType.PRIVATE:
+        try:
+            await bot.delete_messages(msg.chat.id, request_id)
+        except Exception:
+            pass
 
 
 @bot.on_callback_query(filters.regex(r"^ask_cancel$"))
@@ -66,6 +75,7 @@ async def capture_input(bot, message):
         fut.set_result(None)  # a command cancels the prompt and still runs
         return
     fut.set_result(message)
+    await ui.delete_quiet(message)  # the typed ID / text never stays in the chat
     message.stop_propagation()
 
 
@@ -78,14 +88,15 @@ async def start_cmd(bot, message):
     text = ui.start_text(message.from_user, TASK, is_admin)
     kb = ui.main_menu(is_admin)
     try:
-        await bot.send_message(
+        sent = await bot.send_message(
             message.chat.id, text, reply_markup=kb,
             message_effect_id=MENU_EFFECT_ID, link_preview_options=ui.NO_PREVIEW,
         )
     except Exception:
-        await bot.send_message(
+        sent = await bot.send_message(
             message.chat.id, text, reply_markup=kb, link_preview_options=ui.NO_PREVIEW
         )
+    ui.remember_request(sent, message)  # Close will also remove your /start
 
 
 @bot.on_callback_query(filters.regex(r"^start_cb$"))
@@ -205,7 +216,6 @@ async def _ask_destinations(chat_id, user_id):
     )
     if resp is None:
         return None
-    await ui.delete_quiet(resp)
     ids = store.parse_ids(resp.text or "")
     if not ids:
         await ui.notice(bot, chat_id, "❌ Invalid. Every ID must look like `-1001234567890`.", 10)
@@ -218,6 +228,7 @@ async def _ask_destinations(chat_id, user_id):
 @bot.on_message(filters.command("setdest") & filters.user(ADMINS))
 async def setdest_cmd(bot, message):
     args = message.command[1:]
+    await ui.delete_quiet(message)
     if args:
         ids = store.parse_ids(" ".join(args))
         if not ids:
@@ -237,6 +248,7 @@ async def setdest_cmd(bot, message):
 
 @bot.on_message(filters.command("cleardest") & filters.user(ADMINS))
 async def cleardest_cmd(bot, message):
+    await ui.delete_quiet(message)
     store.set_destinations([])
     await ui.notice(bot, message.chat.id, "🧹 Default destination cleared.", 10)
 
@@ -299,7 +311,6 @@ async def caption_set(bot, query):
     if resp is None:
         return
     ok = await save_custom_caption(resp.text.html)
-    await ui.delete_quiet(resp)
     await ui.notice(bot, chat_id, "✅ Caption saved." if ok else "❌ Could not save the caption.", 8)
     text, kb = await _caption_view()
     await ui.safe_edit(query.message, text, kb)
@@ -333,7 +344,8 @@ async def setcaption_cmd(bot, message):
 @bot.on_message(filters.command("removecaption") & filters.user(ADMINS))
 async def removecaption_cmd(bot, message):
     ok = await remove_custom_caption()
-    await message.reply_text("✅ Custom caption removed." if ok else "❌ No custom caption set.", quote=True)
+    await ui.delete_quiet(message)
+    await ui.notice(bot, message.chat.id, "✅ Custom caption removed." if ok else "❌ No custom caption set.", 10)
 
 
 @bot.on_message(filters.command("showcaption") & filters.user(ADMINS))
