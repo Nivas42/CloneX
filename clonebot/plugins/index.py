@@ -1,624 +1,395 @@
 # Copyright (C) 2024 @jithumon
 #
+# This is Index.py (pro UI edition)
+#
 # This file is part of clonebot.
 
 import asyncio
 import time
-from datetime import datetime
 from typing import AsyncGenerator, Union
 
-import pytz
 from pyrogram import filters, types
-from pyrogram.enums import ChatMemberStatus, MessageMediaType
-from pyrogram.errors import (
-    ChannelInvalid,
-    ChannelPrivate,
-    FloodWait,
-    PeerIdInvalid,
-)
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.enums import ChatMemberStatus
+from pyrogram.errors import FloodWait
+from pyrogram.types import InlineKeyboardButton as Btn
+from pyrogram.types import InlineKeyboardMarkup as Kb
 
 from __main__ import bot, user
 from clonebot import ADMINS, LOGGER, SESSION
-
 from clonebot.db.clone_sql import save_data_batch
+from clonebot.utils import ui
+from clonebot.utils.control import INDEX
 from clonebot.utils.file_support import unpack_new_file_id
 
 lock = asyncio.Lock()
-limit_no = ""
-skip_no = ""
-index_task = None
-IST = pytz.timezone("Asia/Kolkata")
+PROGRESS_EVERY = 8
+BATCH_SIZE = 100
 
 # False = every file of an album keeps its own caption (recommended).
 # True  = the captions of the whole album are merged onto its first file.
 MERGE_ALBUM_CAPTIONS = False
 
+CATEGORIES = {
+    "empty": "All messages",
+    "docvid": "Documents & videos",
+    "document": "Documents",
+    "photo": "Photos",
+    "video": "Videos",
+    "audio": "Audio",
+}
 
-@bot.on_message(filters.private & filters.command(["index"]) & filters.user(ADMINS))
-async def index_files(bot, message):
-    if lock.locked():
-        await message.reply("Wait until the previous process completes.")
-        return
-    user_id = message.from_user.id
-    id_mess = await message.reply_text(
-        "Send me ID of the channel you want to index.",
-        quote=True,
-    )
+
+# ---------------------------------------------------------------------------
+# Step 1: choose channel
+# ---------------------------------------------------------------------------
+async def _detect_worker(channel_id):
+    """Bot if it is admin there, else the user session if it is a member."""
     try:
-        chat = await bot.listen_message(
-            chat_id=user_id, filters=filters.text, timeout=300
-        )
-    except TimeoutError:
-        await id_mess.edit_text(
-            "Error!!\n\nRequest timed out.\nRestart by using /index",
-        )
-        return
-
-    channel_id = chat.text
-
-    if not channel_id.startswith("-100"):
-        await chat.reply_text(
-            "Wrong Channel ID, kindly check again and retry with /index"
-        )
-        return
-
-    try:
-        get_user = await bot.get_chat_member(int(channel_id), "me")
-        if (
-            get_user.status == ChatMemberStatus.ADMINISTRATOR
-            or get_user.status == ChatMemberStatus.OWNER
-        ):
-            worker = "bot"
-    except (ChannelInvalid, ChannelPrivate, PeerIdInvalid):
-        if SESSION:
-            bot_err = await chat.reply_text(
-                "Unable to access chat with bot, trying to access with USER..."
-            )
-            get_user = await user.get_chat_member(int(channel_id), "me")
-            if (
-                get_user.status == ChatMemberStatus.ADMINISTRATOR
-                or get_user.status == ChatMemberStatus.OWNER
-                or get_user.status == ChatMemberStatus.MEMBER
+        m = await bot.get_chat_member(channel_id, "me")
+        if m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+            return "bot"
+    except Exception:
+        pass
+    if SESSION and user is not None:
+        try:
+            m = await user.get_chat_member(channel_id, "me")
+            if m.status in (
+                ChatMemberStatus.ADMINISTRATOR,
+                ChatMemberStatus.OWNER,
+                ChatMemberStatus.MEMBER,
             ):
-                worker = "user"
-            else:
-                await bot_err.edit_text(
-                    "I cannot access this channel, please try again"
-                )
-                return
-        else:
-            await chat.reply_text(
-                "I'm unable to access this chat as a bot. Kindly check if I'm admin there or add user session if can't make me admin"
-            )
-            return
+                return "user"
+        except Exception:
+            pass
+    return None
 
-    MSG_STR_BTN = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "From Starting", callback_data=f"frm_1_{worker}_{channel_id}"
-                ),
-                InlineKeyboardButton(
-                    "From Specific Message",
-                    callback_data=f"frm_spc_{worker}_{channel_id}",
-                ),
-            ]
-        ]
+
+async def index_flow(chat_id, user_id):
+    if lock.locked() or INDEX.running:
+        await ui.notice(bot, chat_id, "⏳ An indexing job is already running. Send /status to see it.")
+        return
+    cid = await ui.ask_int(
+        bot, chat_id, user_id,
+        "🔍 **Index a channel**\nSend the channel ID (`-100…`).",
+        prefix="-100",
     )
-    if worker == "bot":
-        indx_ms = "Got access to chat with Bot. Indexing will be done with **Bot** & cloning will be faster than with User."
-    elif worker == "user":
-        indx_ms = "Got access to chat with User. Indexing will be done with **User** & **cloning will be much slower than with Bot.**"
-
-    await chat.reply(
-        text=f"{indx_ms}\n\nNow, please confirm the message id from where do you want to start forwarding.",
-        quote=True,
-        reply_markup=MSG_STR_BTN,
-    )
-    await id_mess.delete()
-
-
-@bot.on_callback_query(filters.regex("^frm_"))
-async def clone_from_handler(bot, query):
-    user_id = query.from_user.id
-    data = query.data.split("_", 3)
-    start = data[1]
-    worker = data[2]
-    frm_cnl_id = data[3]
-
-    skip = None
-    if start == "spc":
-        mid_mss = await query.message.reply_text(
-            "Send the ID of message from where you want to start forwarding."
+    if cid is None:
+        return
+    status = await bot.send_message(chat_id, "🔎 Checking access…")
+    worker = await _detect_worker(int(cid))
+    if worker is None:
+        await ui.safe_edit(
+            status,
+            "🚫 **Cannot access this chat.**\n\nMake the bot an admin there, or join it with "
+            "your user session and set `SESSION`.",
+            ui.back_kb(),
         )
-        mess = mid_mss
-        await query.message.delete()
-        try:
-            skip = await bot.listen_message(
-                chat_id=user_id, filters=filters.text, timeout=300
-            )
-            skip_no = skip.text
-        except TimeoutError:
-            await mid_mss.edit_text(
-                "Error!!\n\nRequest timed out.\nRestart by using /index",
-            )
-            return
-    else:
-        skip_no = 0
-        mess = query.message
-
-    try:
-        skip_no = int(skip_no)
-    except Exception:
-        STR_BTN = InlineKeyboardMarkup(
+        return
+    title = await ui.chat_title(int(cid), bot if worker == "bot" else user)
+    mode = (
+        "**Bot** · fast cloning"
+        if worker == "bot"
+        else "**User session** · cloning is slower, with anti-ban rests"
+    )
+    await ui.safe_edit(
+        status,
+        f"✅ **Access OK**\n{ui.LINE}\n📡 Chat: `{ui.clean(title)}`\n🛠 Worker: {mode}\n\n"
+        "Where should indexing **start**?",
+        Kb(
             [
                 [
-                    InlineKeyboardButton(
-                        "Start From Specific Message ID",
-                        callback_data=f"frm_spc_{worker}_{frm_cnl_id}",
-                    ),
+                    Btn("⏮ From beginning", callback_data=f"frm_1_{worker}_{cid}"),
+                    Btn("🔢 From message ID", callback_data=f"frm_spc_{worker}_{cid}"),
                 ]
             ]
-        )
-        if skip:
-            await skip.reply(
-                text="Thats an invalid ID, It should be an integer.\nTry again.",
-                reply_markup=STR_BTN,
-            )
-        else:
-            await mess.reply_text("Some error occured.")
-            LOGGER.error(
-                "Some error occured while setting start message count during indexing"
-            )
-        return
-
-    MSG_END_BTN = InlineKeyboardMarkup(
-        [
-            [
-                # InlineKeyboardButton(
-                #     "Till End", callback_data=f"till_0_{worker}_{frm_cnl_id}_{skip_no}"
-                # ),
-                InlineKeyboardButton(
-                    "Till Message ID",
-                    callback_data=f"till_spc_{worker}_{frm_cnl_id}_{skip_no}",
-                ),
-            ]
-        ]
+        ),
     )
-    fd_ms = "Please confirm till where you want to forward."
+
+
+@bot.on_message(filters.private & filters.command("index") & filters.user(ADMINS))
+async def index_cmd(bot, message):
+    await index_flow(message.chat.id, message.from_user.id)
+
+
+@bot.on_callback_query(filters.regex("^idx_start$") & filters.user(ADMINS))
+async def index_btn(bot, query):
+    await query.answer()
+    await index_flow(query.message.chat.id, query.from_user.id)
+
+
+# ---------------------------------------------------------------------------
+# Step 2: start id
+# ---------------------------------------------------------------------------
+def _end_kb(worker, cid, skip_no):
+    rows = []
+    if worker == "user":  # bots cannot read chat history, so only the user can find the end
+        rows.append([Btn("⏭ Till the end", callback_data=f"till_0_{worker}_{cid}_{skip_no}")])
+    rows.append([Btn("🔢 Till message ID", callback_data=f"till_spc_{worker}_{cid}_{skip_no}")])
+    return Kb(rows)
+
+
+@bot.on_callback_query(filters.regex("^frm_") & filters.user(ADMINS))
+async def from_handler(bot, query):
+    await query.answer()
+    _, start, worker, cid = query.data.split("_", 3)
+    chat_id = query.message.chat.id
     if start == "spc":
-        await mess.reply(
-            text=fd_ms,
-            reply_markup=MSG_END_BTN,
-        )
-        await mess.delete()
-    else:
-        await mess.edit(
-            text=fd_ms,
-            reply_markup=MSG_END_BTN,
-        )
-
-
-@bot.on_callback_query(filters.regex("^till_"))
-async def clone_till_handler(bot, query):
-    user_id = query.from_user.id
-    data = query.data.split("_", 4)
-    end = data[1]
-    worker = data[2]
-    frm_cnl_id = data[3]
-    skip_no = data[4]
-
-    limit = None
-    if end == "spc":
-        mid_mss = await query.message.reply_text(
-            "Send the Message ID till where you want to forward."
-        )
-        mess = mid_mss
-        await query.message.delete()
-        try:
-            limit = await bot.listen_message(
-                chat_id=user_id, filters=filters.text, timeout=300
-            )
-            limit_no = limit.text
-        except TimeoutError:
-            await mid_mss.edit_text(
-                "Error!!\n\nRequest timed out.\nRestart by using /index",
-            )
+        text = await ui.ask_int(bot, chat_id, query.from_user.id, "🔢 Send the **message ID** to start from.")
+        if text is None:
             return
+        skip_no = max(int(text), 1)
+        await query.message.delete()
+        await bot.send_message(chat_id, "🎯 Where should indexing **end**?", reply_markup=ui.with_close(_end_kb(worker, cid, skip_no)))
     else:
-        limit_no = 0
-        mess = query.message
+        await ui.safe_edit(query.message, "🎯 Where should indexing **end**?", _end_kb(worker, cid, 1))
 
-    try:
-        limit_no = int(limit_no)
-    except Exception:
-        END_BTN = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "Till Message ID",
-                        callback_data=f"till_spc_{worker}_{frm_cnl_id}_{skip_no}",
-                    ),
-                ]
-            ]
-        )
-        if limit:
-            await limit.reply(
-                text="Thats an invalid ID, It should be an integer.\nTry again.",
-                reply_markup=END_BTN,
-            )
-        else:
-            await mess.reply_text("Some error occured.")
-            LOGGER.error(
-                "Some error occured while setting end message count during indexing"
-            )
+
+# ---------------------------------------------------------------------------
+# Step 3: end id
+# ---------------------------------------------------------------------------
+async def _latest_id(chat_id):
+    async for m in user.get_chat_history(chat_id, limit=1):
+        return m.id
+    return 0
+
+
+@bot.on_callback_query(filters.regex("^till_") & filters.user(ADMINS))
+async def till_handler(bot, query):
+    await query.answer()
+    _, end, worker, cid, skip_no = query.data.split("_", 4)
+    chat_id, skip_no = query.message.chat.id, int(skip_no)
+
+    if end == "spc":
+        text = await ui.ask_int(bot, chat_id, query.from_user.id, "🔢 Send the **message ID** to stop at.")
+        if text is None:
+            return
+        end_id = int(text)
+        await query.message.delete()
+        target = None
+    else:
+        try:
+            end_id = await _latest_id(int(cid))
+        except Exception as e:
+            await ui.safe_edit(query.message, f"❌ Could not read the last message ID: `{e}`", ui.back_kb())
+            return
+        target = query.message
+
+    if end_id < skip_no:
+        await ui.notice(bot, chat_id, "❌ The end ID must be larger than the start ID.", 10)
         return
 
-    CAT_BTN = InlineKeyboardMarkup(
+    rows = [[Btn("📚 All messages", callback_data=f"cat_empty_{worker}_{cid}_{skip_no}_{end_id}")]]
+    rows.append([Btn("📄 Docs & videos", callback_data=f"cat_docvid_{worker}_{cid}_{skip_no}_{end_id}")])
+    rows.append(
         [
-            [
-                InlineKeyboardButton(
-                    "All Messages",
-                    callback_data=f"cat_empty_{worker}_{frm_cnl_id}_{skip_no}_{limit_no}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "Documents & Videos",
-                    callback_data=f"cat_docvid_{worker}_{frm_cnl_id}_{skip_no}_{limit_no}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "Document",
-                    callback_data=f"cat_document_{worker}_{frm_cnl_id}_{skip_no}_{limit_no}",
-                ),
-                InlineKeyboardButton(
-                    "Photos",
-                    callback_data=f"cat_photo_{worker}_{frm_cnl_id}_{skip_no}_{limit_no}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "Videos",
-                    callback_data=f"cat_video_{worker}_{frm_cnl_id}_{skip_no}_{limit_no}",
-                ),
-                InlineKeyboardButton(
-                    "Audios",
-                    callback_data=f"cat_audio_{worker}_{frm_cnl_id}_{skip_no}_{limit_no}",
-                ),
-            ],
+            Btn("📁 Documents", callback_data=f"cat_document_{worker}_{cid}_{skip_no}_{end_id}"),
+            Btn("🖼 Photos", callback_data=f"cat_photo_{worker}_{cid}_{skip_no}_{end_id}"),
         ]
     )
-    fd_ms = "Now choose what type of messages you want to forward."
-    if end == "spc":
-        await mess.reply(
-            text=fd_ms,
-            reply_markup=CAT_BTN,
-        )
-        await mess.delete()
-    else:
-        await mess.edit(
-            text=fd_ms,
-            reply_markup=CAT_BTN,
-        )
-
-
-@bot.on_callback_query(filters.regex("^cat_"))
-async def category_handler(bot, query):
-    data = query.data.split("_", 5)
-    cat = data[1]
-    worker = data[2]
-    frm_cnl_id = data[3]
-    skip_no = int(data[4])
-    limit_no = int(data[5])
-    global index_task
-    kb = InlineKeyboardMarkup(
+    rows.append(
         [
-            [
-                InlineKeyboardButton("Cancel", callback_data="cancel_index"),
-            ]
+            Btn("🎬 Videos", callback_data=f"cat_video_{worker}_{cid}_{skip_no}_{end_id}"),
+            Btn("🎵 Audio", callback_data=f"cat_audio_{worker}_{cid}_{skip_no}_{end_id}"),
         ]
-    )
-
-    mess = query.message
-    indx_strt = await mess.edit(
-        "Indexing Started...\nProgress will be updated every few seconds.",
-        reply_markup=kb,
-    )
-
-    index_task = asyncio.create_task(
-        index_handler(
-            bot, query, frm_cnl_id, worker, indx_strt, cat, skip_no, limit_no
-        )
-    )
-
-
-def _fmt(sec):
-    sec = int(sec)
-    h, r = divmod(sec, 3600)
-    m, s = divmod(r, 60)
-    return f"{h}h {m}m {s}s" if h else f"{m}m {s}s"
-
-
-async def show_progress(msg, scanned, total, files, saved, skipped, start_time):
-    elapsed = max(time.time() - start_time, 1)
-    speed = scanned / elapsed
-    shown = min(scanned, total) if total else scanned
-    pct = min(scanned / total * 100, 100) if total else 0
-    eta = (max(total - scanned, 0) / speed) if speed > 0 else 0
-    filled = int(pct // 10)
-    bar = "█" * filled + "░" * (10 - filled)
-    kb = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("Cancel", callback_data="cancel_index")]]
     )
     text = (
-        f"Indexing...\n"
-        f"Scanned: `{shown}` / `{total}`\n"
-        f"[{bar}] `{pct:.1f}%`\n"
-        f"Files found: `{files}`\n"
-        f"Saved: `{saved}` | Skipped: `{skipped}`\n"
-        f"Speed: `{speed:.1f}` msg/s\n"
-        f"Elapsed: `{_fmt(elapsed)}` | ETA: `{_fmt(eta)}`"
+        f"📦 Range: `{ui.num(skip_no)}` → `{ui.num(end_id)}` "
+        f"(`{ui.num(end_id - skip_no + 1)}` messages)\n\nWhat should be indexed?"
     )
-    try:
-        await msg.edit(text=text, reply_markup=kb)
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-    except Exception as e:
-        LOGGER.warning("Progress update failed: %s", e)
+    if target:
+        await ui.safe_edit(target, text, Kb(rows))
+    else:
+        await bot.send_message(chat_id, text, reply_markup=ui.with_close(Kb(rows)))
 
 
-async def index_handler(
-    bot, query, frm_cnl_id, worker, indx_strt, cat, skip_no, limit_no
-):
-    current = skip_no
-    msg_count = 0
-    saved = 0
-    skipped = 0
-    from_chat = int(frm_cnl_id)
+# ---------------------------------------------------------------------------
+# Step 4: run
+# ---------------------------------------------------------------------------
+@bot.on_callback_query(filters.regex("^cat_") & filters.user(ADMINS))
+async def category_handler(bot, query):
+    _, cat, worker, cid, skip_no, end_id = query.data.split("_", 5)
+    if lock.locked() or INDEX.running:
+        await query.answer("An indexing job is already running.", show_alert=True)
+        return
+    await query.answer("Starting…")
+    start, end = int(skip_no), int(end_id)
+    title = await ui.chat_title(int(cid), bot if worker == "bot" else user)
+    INDEX.start(total=end - start + 1, label=f"{title} · {CATEGORIES.get(cat, cat)}")  # claim first
+    panel = ui.Panel(query.message, interval=PROGRESS_EVERY)
+    INDEX.panel = panel
+    await panel.show(ui.index_card_live(INDEX), ui.index_kb(), force=True)
+    INDEX.task = asyncio.create_task(index_handler(panel, cid, worker, cat, start, end))
 
-    batch_size = 100
-    batch_data = []
-    media_groups = {}
-    processed_groups = set()
 
-    scanned = 0
-    start_time = time.time()
-    last_update = 0
-
-    async with lock:
+async def iter_messages(
+    client, chat_id: Union[int, str], start: int, end: int
+) -> AsyncGenerator["types.Message", None]:
+    """Yield messages with IDs start..end (inclusive), 200 per request."""
+    cur = max(start, 1)
+    while cur <= end:
+        ids = list(range(cur, min(cur + 200, end + 1)))
         try:
-            if worker == "bot":
-                robot = bot
-            elif worker == "user":
-                robot = user
-            else:
-                LOGGER.error("Something went wrong while indexing")
-                await indx_strt.edit(
-                    text="Something went wrong, restart by using /index"
-                )
-                return
-
-            async for msg in iter_messages(robot, from_chat, limit_no, current):
-                scanned += 1
-                if time.time() - last_update >= 8:
-                    last_update = time.time()
-                    await show_progress(
-                        indx_strt,
-                        scanned,
-                        limit_no,
-                        msg_count,
-                        saved,
-                        skipped,
-                        start_time,
-                    )
-
-                if msg.empty or msg.service:
-                    continue
-
-                file_name = ""
-                msg_caption = msg.caption
-
-                media_types = {
-                    "document": MessageMediaType.DOCUMENT,
-                    "photo": MessageMediaType.PHOTO,
-                    "video": MessageMediaType.VIDEO,
-                    "audio": MessageMediaType.AUDIO,
-                }
-                media_types_2 = {
-                    "document": MessageMediaType.DOCUMENT,
-                    "video": MessageMediaType.VIDEO,
-                }
-
-                file_id = None
-                file_type = None
-                file_name = None
-
-                if msg.media_group_id:
-                    if msg.media_group_id not in media_groups:
-                        media_groups[msg.media_group_id] = []
-                    media_groups[msg.media_group_id].append(msg)
-
-                    msg_count += 1
-                    current += 1
-                    continue
-
-                if cat in ("document", "photo", "video", "audio"):
-                    if msg.media and msg.media.value == cat:
-                        file_id, file_type, file_name = await get_file_det(msg, worker)
-                elif cat == "docvid":
-                    if msg.media and msg.media.value in ["document", "video"]:
-                        file_id, file_type, file_name = await get_file_det(msg, worker)
-                elif cat == "empty":
-                    if msg.media:
-                        file_id, file_type, file_name = await get_file_det(msg, worker)
-                    else:
-                        file_id = f"{from_chat}_{msg.id}"
-                        file_type = "messages"
-                        file_name = f"message_{from_chat}_{msg.id}"
-
-                if file_name:
-                    batch_data.append(
-                        {
-                            "file_name": file_name,
-                            "file_id": file_id,
-                            "from_channel": str(from_chat),
-                            "file_type": file_type,
-                            "message_id": msg.id,
-                            "use": "clone",
-                            "worker": worker,
-                            "caption": msg_caption,
-                        }
-                    )
-
-                    msg_count += 1
-                    current += 1
-
-                    if len(batch_data) >= batch_size:
-                        try:
-                            batch_saved, batch_skipped = await save_data_batch(
-                                batch_data
-                            )
-                            saved += batch_saved
-                            skipped += batch_skipped
-                            batch_data = []
-                        except Exception as e:
-                            LOGGER.error(f"Batch processing error: {e}")
-                            await indx_strt.reply(f"Batch Error:\n{e}")
-                            return
-
-            for media_group_id, group_messages in media_groups.items():
-                if media_group_id in processed_groups:
-                    continue
-
-                group_messages.sort(key=lambda x: x.id)
-
-                combined_caption = ""
-                captions = []
-                for group_msg in group_messages:
-                    if group_msg.caption:
-                        captions.append(group_msg.caption)
-
-                if captions:
-                    combined_caption = "\n\n".join(captions)
-
-                for idx, group_msg in enumerate(group_messages):
-                    file_id = None
-                    file_type = None
-                    file_name = None
-
-                    if cat in ("document", "photo", "video", "audio"):
-                        if group_msg.media and group_msg.media.value == cat:
-                            file_id, file_type, file_name = await get_file_det(group_msg, worker)
-                    elif cat == "docvid":
-                        if group_msg.media and group_msg.media.value in ["document", "video"]:
-                            file_id, file_type, file_name = await get_file_det(group_msg, worker)
-                    elif cat == "empty":
-                        if group_msg.media:
-                            file_id, file_type, file_name = await get_file_det(group_msg, worker)
-
-                    if file_name:
-                        caption_to_use = (
-                            combined_caption
-                            if (MERGE_ALBUM_CAPTIONS and idx == 0)
-                            else group_msg.caption
-                        )
-
-                        batch_data.append(
-                            {
-                                "file_name": f"{file_name}_group_{idx+1}",
-                                "file_id": file_id,
-                                "from_channel": str(from_chat),
-                                "file_type": file_type,
-                                "message_id": group_msg.id,
-                                "use": "clone",
-                                "worker": worker,
-                                "caption": caption_to_use,
-                            }
-                        )
-
-                processed_groups.add(media_group_id)
-
-            if batch_data:
-                try:
-                    batch_saved, batch_skipped = await save_data_batch(batch_data)
-                    saved += batch_saved
-                    skipped += batch_skipped
-                except Exception as e:
-                    LOGGER.error(f"Final batch processing error: {e}")
-
-            elapsed = time.time() - start_time
-            await indx_strt.edit(
-                f"Successfully Indexed `{msg_count}` messages.\nSaved: `{saved}`\nDuplicate/Skipped: `{skipped}`\nTime taken: `{_fmt(elapsed)}`"
-            )
-            LOGGER.info(
-                "Successfully Indexed %s messages. Saved: %s, Skipped: %s",
-                msg_count,
-                saved,
-                skipped,
-            )
-
+            messages = await client.get_messages(chat_id=chat_id, message_ids=ids)
         except FloodWait as e:
-            LOGGER.warning("Floodwait while indexing, sleeping for %s", e.value)
-            await asyncio.sleep(e.value)
-            await indx_strt.edit("Continuing indexing after Floodwait...")
-            await index_handler(bot, query, skip_no=current)
+            LOGGER.warning("FloodWait %ss while indexing", e.value)
+            await asyncio.sleep(e.value + 1)
+            continue
         except Exception as e:
-            LOGGER.error(f"Error during indexing: {e}")
-            await indx_strt.edit_text(f"Error:\n{e}")
+            LOGGER.error("Error fetching messages: %s", e)
+            return
+        for m in messages:
+            yield m
+        cur += len(ids)
 
 
 async def get_file_det(msg, worker):
     media = getattr(msg, msg.media.value, None)
-    if media is not None:
-        if worker == "bot":
-            file_id, file_ref = unpack_new_file_id(media.file_id)
-        elif worker == "user":
-            file_id = media.file_id
-        file_type = msg.media.value
-
-        if file_type == "photo":
-            file_name = file_id
-        else:
-            file_name = getattr(media, "file_name", None)
-            if file_name is None:
-                file_name = file_id
+    # Link previews (web_page), polls, locations, contacts... have no file_id
+    if media is None or not hasattr(media, "file_id"):
+        return None, None, None
+    file_id = unpack_new_file_id(media.file_id)[0] if worker == "bot" else media.file_id
+    file_type = msg.media.value
+    file_name = file_id if file_type == "photo" else (getattr(media, "file_name", None) or file_id)
     return file_id, file_type, file_name
 
 
-async def iter_messages(
-    bot,
-    chat_id: Union[int, str],
-    limit: int,
-    offset: int = 0,
-) -> AsyncGenerator["types.Message", None]:
-    current = offset
-    while current < offset + limit:
-        new_diff = min(200, offset + limit - current)
-        if new_diff <= 0:
-            return
+async def _entry_for(msg, cat, worker, from_chat):
+    """Returns (file_id, file_type, file_name) or Nones if the message is filtered out."""
+    if cat in ("document", "photo", "video", "audio"):
+        if msg.media and msg.media.value == cat:
+            return await get_file_det(msg, worker)
+    elif cat == "docvid":
+        if msg.media and msg.media.value in ("document", "video"):
+            return await get_file_det(msg, worker)
+    elif cat == "empty":
+        if msg.media:
+            found = await get_file_det(msg, worker)
+            if found[1]:
+                return found
+        # text, link previews, polls etc.: stored as a plain message and copied as-is
+        if msg.text or msg.media:
+            return f"{from_chat}_{msg.id}", "messages", f"message_{from_chat}_{msg.id}"
+    return None, None, None
+
+
+async def index_handler(panel, frm_cnl_id, worker, cat, start, end):
+    from_chat = int(frm_cnl_id)
+    total = end - start + 1
+    cancel_kb = ui.index_kb()
+    begin = INDEX.started
+    scanned = found = saved = skipped = 0
+    batch, groups = [], {}
+
+    async def flush():
+        nonlocal batch, saved, skipped
+        if batch:
+            s, k = await save_data_batch(batch)
+            saved += s
+            skipped += k
+            batch = []
+
+    async with lock:
         try:
-            messages = await bot.get_messages(
-                chat_id=chat_id,
-                message_ids=list(range(current, current + new_diff + 1)),
+            robot = bot if worker == "bot" else user if worker == "user" else None
+            if robot is None:
+                await panel.show("❌ Unknown worker. Restart with /index.", ui.back_kb(), force=True)
+                return
+
+            async for msg in iter_messages(robot, from_chat, start, end):
+                scanned += 1
+                INDEX.update(scanned, found, saved, skipped)
+                await panel.show(ui.index_card_live(INDEX), cancel_kb)
+                if msg.empty or msg.service:
+                    continue
+
+                if msg.media_group_id:
+                    groups.setdefault(msg.media_group_id, []).append(msg)
+                    found += 1
+                    continue
+
+                try:
+                    file_id, file_type, file_name = await _entry_for(msg, cat, worker, from_chat)
+                except Exception as e:
+                    LOGGER.warning("Skipping message %s: %s", msg.id, e)
+                    skipped += 1
+                    continue
+                if not file_name:
+                    continue
+                batch.append(
+                    {
+                        "file_name": file_name, "file_id": file_id, "from_channel": str(from_chat),
+                        "file_type": file_type, "message_id": msg.id, "use": "clone",
+                        "worker": worker, "caption": msg.caption,
+                    }
+                )
+                found += 1
+                if len(batch) >= BATCH_SIZE:
+                    await flush()
+
+            # Albums are added after the normal messages (original behaviour)
+            for group_msgs in groups.values():
+                group_msgs.sort(key=lambda x: x.id)
+                merged = "\n\n".join(m.caption for m in group_msgs if m.caption)
+                for idx, gm in enumerate(group_msgs):
+                    try:
+                        file_id, file_type, file_name = await _entry_for(gm, cat, worker, from_chat)
+                    except Exception as e:
+                        LOGGER.warning("Skipping album message %s: %s", gm.id, e)
+                        skipped += 1
+                        continue
+                    if not file_name:
+                        continue
+                    caption = merged if (MERGE_ALBUM_CAPTIONS and idx == 0) else gm.caption
+                    batch.append(
+                        {
+                            "file_name": f"{file_name}_group_{idx + 1}", "file_id": file_id,
+                            "from_channel": str(from_chat), "file_type": file_type,
+                            "message_id": gm.id, "use": "clone", "worker": worker, "caption": caption,
+                        }
+                    )
+                    if len(batch) >= BATCH_SIZE:
+                        await flush()
+            await flush()
+            INDEX.update(scanned, found, saved, skipped)
+
+            elapsed = time.time() - begin
+            text = "\n".join(
+                [
+                    "✅ **Indexing complete**",
+                    ui.LINE,
+                    ui.row("🧾", "Scanned", ui.num(scanned)),
+                    ui.row("📁", "Files found", ui.num(found)),
+                    ui.row("💾", "Saved", ui.num(saved)),
+                    ui.row("♻️", "Duplicates / skipped", ui.num(skipped)),
+                    ui.row("⏱", "Time taken", ui.fmt_time(elapsed)),
+                ]
             )
-            for message in messages:
-                yield message
-                current += 1
+            LOGGER.info("Indexed %s messages. Saved: %s, Skipped: %s", found, saved, skipped)
+            await panel.show(
+                text,
+                Kb([[Btn("🚀 Clone now", callback_data="clone_new")], [Btn("🏠 Menu", callback_data="start_cb")]]),
+                force=True,
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            LOGGER.error(f"Error fetching messages: {e}")
-            return
+            LOGGER.exception("Error during indexing")
+            await panel.show(f"❌ **Indexing failed**\n`{e}`", ui.back_kb(), force=True)
+        finally:
+            INDEX.finish()
 
 
-@bot.on_callback_query(filters.regex(r"^cancel_index"))
+@bot.on_callback_query(filters.regex(r"^cancel_index$") & filters.user(ADMINS))
 async def cancel_indexing(bot, query):
-    global index_task
-    user_id = query.from_user.id
-    if index_task and not index_task.done():
-        index_task.cancel()
-        await query.message.edit("Indexing cancelled.")
-        LOGGER.info("User requested cancellation of indexing.. : %s", user_id)
+    task = INDEX.task
+    if task and not task.done():
+        task.cancel()
+        await query.answer("Cancelled")
+        await ui.safe_edit(
+            query.message,
+            "🛑 Indexing cancelled. Files saved so far are kept.",
+            ui.back_kb(),
+        )
+        LOGGER.info("Indexing cancelled by %s", query.from_user.id)
     else:
-        await query.message.edit("No active indexing process to cancel.")
+        await query.answer("No active indexing job.", show_alert=True)
