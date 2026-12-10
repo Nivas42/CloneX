@@ -108,7 +108,9 @@ async def index_flow(chat_id, user_id):
 
 @bot.on_message(filters.private & filters.command("index") & filters.user(ADMINS))
 async def index_cmd(bot, message):
-    await index_flow(message.chat.id, message.from_user.id)
+    chat_id, user_id = message.chat.id, message.from_user.id
+    await ui.delete_quiet(message)  # keep the chat clean
+    await index_flow(chat_id, user_id)
 
 
 @bot.on_callback_query(filters.regex("^idx_start$") & filters.user(ADMINS))
@@ -222,10 +224,14 @@ async def category_handler(bot, query):
 
 
 async def iter_messages(
-    client, chat_id: Union[int, str], start: int, end: int
+    client, chat_id: Union[int, str], start: int, end: int, state: dict = None
 ) -> AsyncGenerator["types.Message", None]:
-    """Yield messages with IDs start..end (inclusive), 200 per request."""
-    cur = max(start, 1)
+    """Yield messages with IDs start..end (inclusive), 200 per request.
+
+    Transient errors are retried. If it still fails, the reason and the message
+    ID are stored in `state` so the result card can say the scan stopped early.
+    """
+    cur, errors = max(start, 1), 0
     while cur <= end:
         ids = list(range(cur, min(cur + 200, end + 1)))
         try:
@@ -235,8 +241,17 @@ async def iter_messages(
             await asyncio.sleep(e.value + 1)
             continue
         except Exception as e:
-            LOGGER.error("Error fetching messages: %s", e)
+            errors += 1
+            if errors <= 4:
+                LOGGER.warning("get_messages failed at %s (try %s/4): %s", cur, errors, e)
+                await asyncio.sleep(3 * errors)
+                continue
+            LOGGER.error("Giving up fetching messages at %s: %s", cur, e)
+            if state is not None:
+                state["error"] = f"{type(e).__name__}: {e}"
+                state["stopped_at"] = cur
             return
+        errors = 0
         for m in messages:
             yield m
         cur += len(ids)
@@ -278,15 +293,45 @@ async def index_handler(panel, frm_cnl_id, worker, cat, start, end):
     cancel_kb = ui.index_kb()
     begin = INDEX.started
     scanned = found = saved = skipped = 0
-    batch, groups = [], {}
+    album_files = 0
+    album_pos, album_ids = {}, set()  # position inside each album / albums seen
+    groups = {}  # only used when MERGE_ALBUM_CAPTIONS is True
+    batch = []
+    state = {}
 
     async def flush():
         nonlocal batch, saved, skipped
         if batch:
-            s, k = await save_data_batch(batch)
-            saved += s
-            skipped += k
+            s_, k_ = await save_data_batch(batch)
+            saved += s_
+            skipped += k_
+            if k_:
+                LOGGER.info("Batch of %s: saved %s, skipped %s (already in database)", len(batch), s_, k_)
             batch = []
+
+    async def add(msg, suffix="", caption=None):
+        """Index one message. Returns True if it was added to the batch."""
+        nonlocal found, skipped
+        try:
+            file_id, file_type, file_name = await _entry_for(msg, cat, worker, from_chat)
+        except Exception as e:
+            LOGGER.warning("Skipping message %s: %s", msg.id, e)
+            skipped += 1
+            return False
+        if not file_name:
+            return False
+        batch.append(
+            {
+                "file_name": f"{file_name}{suffix}", "file_id": file_id,
+                "from_channel": str(from_chat), "file_type": file_type,
+                "message_id": msg.id, "use": "clone", "worker": worker,
+                "caption": msg.caption if caption is None else caption,
+            }
+        )
+        found += 1
+        if len(batch) >= BATCH_SIZE:
+            await flush()
+        return True
 
     async with lock:
         try:
@@ -295,7 +340,7 @@ async def index_handler(panel, frm_cnl_id, worker, cat, start, end):
                 await panel.show("❌ Unknown worker. Restart with /index.", ui.back_kb(), force=True)
                 return
 
-            async for msg in iter_messages(robot, from_chat, start, end):
+            async for msg in iter_messages(robot, from_chat, start, end, state):
                 scanned += 1
                 INDEX.update(scanned, found, saved, skipped)
                 await panel.show(ui.index_card_live(INDEX), cancel_kb)
@@ -303,77 +348,71 @@ async def index_handler(panel, frm_cnl_id, worker, cat, start, end):
                     continue
 
                 if msg.media_group_id:
-                    groups.setdefault(msg.media_group_id, []).append(msg)
-                    found += 1
+                    gid = msg.media_group_id
+                    pos = album_pos.get(gid, 0)
+                    album_pos[gid] = pos + 1
+                    if MERGE_ALBUM_CAPTIONS:  # needs the whole album first
+                        groups.setdefault(gid, []).append(msg)
+                        continue
+                    # Normal mode: saved right away, in message order, nothing is deferred
+                    if await add(msg, suffix=f"_group_{pos + 1}"):
+                        album_files += 1
+                        album_ids.add(gid)
                     continue
 
-                try:
-                    file_id, file_type, file_name = await _entry_for(msg, cat, worker, from_chat)
-                except Exception as e:
-                    LOGGER.warning("Skipping message %s: %s", msg.id, e)
-                    skipped += 1
-                    continue
-                if not file_name:
-                    continue
-                batch.append(
-                    {
-                        "file_name": file_name, "file_id": file_id, "from_channel": str(from_chat),
-                        "file_type": file_type, "message_id": msg.id, "use": "clone",
-                        "worker": worker, "caption": msg.caption,
-                    }
-                )
-                found += 1
-                if len(batch) >= BATCH_SIZE:
-                    await flush()
+                await add(msg)
 
-            # Albums are added after the normal messages (original behaviour)
-            for group_msgs in groups.values():
+            for gid, group_msgs in groups.items():  # merge-captions mode only
                 group_msgs.sort(key=lambda x: x.id)
                 merged = "\n\n".join(m.caption for m in group_msgs if m.caption)
                 for idx, gm in enumerate(group_msgs):
-                    try:
-                        file_id, file_type, file_name = await _entry_for(gm, cat, worker, from_chat)
-                    except Exception as e:
-                        LOGGER.warning("Skipping album message %s: %s", gm.id, e)
-                        skipped += 1
-                        continue
-                    if not file_name:
-                        continue
-                    caption = merged if (MERGE_ALBUM_CAPTIONS and idx == 0) else gm.caption
-                    batch.append(
-                        {
-                            "file_name": f"{file_name}_group_{idx + 1}", "file_id": file_id,
-                            "from_channel": str(from_chat), "file_type": file_type,
-                            "message_id": gm.id, "use": "clone", "worker": worker, "caption": caption,
-                        }
-                    )
-                    if len(batch) >= BATCH_SIZE:
-                        await flush()
+                    if await add(gm, suffix=f"_group_{idx + 1}", caption=merged if idx == 0 else gm.caption):
+                        album_files += 1
+                        album_ids.add(gid)
             await flush()
             INDEX.update(scanned, found, saved, skipped)
 
             elapsed = time.time() - begin
-            text = "\n".join(
-                [
-                    "✅ **Indexing complete**",
-                    ui.LINE,
-                    ui.row("🧾", "Scanned", ui.num(scanned)),
-                    ui.row("📁", "Files found", ui.num(found)),
-                    ui.row("💾", "Saved", ui.num(saved)),
-                    ui.row("♻️", "Duplicates / skipped", ui.num(skipped)),
-                    ui.row("⏱", "Time taken", ui.fmt_time(elapsed)),
+            early = "error" in state
+            lines = [
+                "⚠️ **Indexing stopped early**" if early else "✅ **Indexing complete**",
+                ui.LINE,
+                ui.row("🧾", "Scanned", f"{ui.num(scanned)} / {ui.num(total)}"),
+                ui.row("📁", "Files found", ui.num(found)),
+                ui.row("💾", "Saved", ui.num(saved)),
+                ui.row("♻️", "Duplicates / skipped", ui.num(skipped)),
+            ]
+            if album_ids:
+                lines.append(ui.row("📚", "Albums", f"{ui.num(len(album_ids))} albums · {ui.num(album_files)} files"))
+            lines.append(ui.row("⏱", "Time taken", ui.fmt_time(elapsed)))
+            if early:
+                lines += [
+                    "",
+                    f"❌ Could not read messages from ID `{state['stopped_at']}`:",
+                    f"`{ui.clean(state['error'])}`",
+                    f"Run /index again starting **from message ID {state['stopped_at']}**.",
                 ]
+            LOGGER.info(
+                "Indexed %s files (%s album files). Saved: %s, Skipped: %s%s",
+                found, album_files, saved, skipped, " [STOPPED EARLY]" if early else "",
             )
-            LOGGER.info("Indexed %s messages. Saved: %s, Skipped: %s", found, saved, skipped)
             await panel.show(
-                text,
+                "\n".join(lines),
                 Kb([[Btn("🚀 Clone now", callback_data="clone_new")], [Btn("🏠 Menu", callback_data="start_cb")]]),
                 force=True,
             )
         except asyncio.CancelledError:
+            try:  # keep everything found so far, albums included
+                await flush()
+            except Exception as e:
+                LOGGER.error("Could not save the last batch on cancel: %s", e)
             raise
         except Exception as e:
             LOGGER.exception("Error during indexing")
+            try:
+                await flush()
+            except Exception:
+                pass
             await panel.show(f"❌ **Indexing failed**\n`{e}`", ui.back_kb(), force=True)
         finally:
             INDEX.finish()
