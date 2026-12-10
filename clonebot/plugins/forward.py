@@ -1,21 +1,19 @@
 # Copyright (C) 2024 @jithumon
 #
+# This is Forward.py (pro UI edition)
+#
 # This file is part of clonebot.
 
 import asyncio
 import time
 from collections import deque
-from datetime import datetime
 from sqlite3 import OperationalError
 
-import pytz
 from pyrogram import filters
 from pyrogram.errors import FloodWait
-from pyrogram.types import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    LinkPreviewOptions,
-)
+from pyrogram.types import InlineKeyboardButton as Btn
+from pyrogram.types import InlineKeyboardMarkup as Kb
+from pyrogram.types import LinkPreviewOptions
 
 from __main__ import bot, user
 from clonebot import ADMINS, LOGGER
@@ -24,18 +22,15 @@ from clonebot.db.forward_sql import (
     get_source_channels,
     init_database,
 )
-
-IST = pytz.timezone("Asia/Kolkata")
+from clonebot.utils import ui
 
 SOURCE_CHATS = []
-file_groups = []
 
-# Live statistics (kept in memory, reset when the bot restarts)
+# Live statistics (in memory, reset on restart or with the Reset button)
 STATS = {"ok": 0, "failed": 0, "last": None, "start": time.time()}
 PAIR_COUNTS = {}
 
-# Remember recently handled messages so a post is never copied twice
-# (this matters only if both the bot and the user session see the same chat).
+# Never copy the same post twice (bot and user session may both see a chat)
 _seen = set()
 _seen_order = deque(maxlen=2000)
 
@@ -58,68 +53,78 @@ def _to_int(x):
         return int(x[0])
 
 
-def _fmt(sec):
-    sec = int(sec)
-    d, r = divmod(sec, 86400)
-    h, r = divmod(r, 3600)
-    m, s = divmod(r, 60)
-    if d:
-        return f"{d}d {h}h {m}m"
-    if h:
-        return f"{h}h {m}m {s}s"
-    return f"{m}m {s}s"
-
-
 def _record(src, dst, ok):
     if ok:
         STATS["ok"] += 1
         PAIR_COUNTS[(src, dst)] = PAIR_COUNTS.get((src, dst), 0) + 1
-        STATS["last"] = datetime.now(IST).strftime("%I:%M:%S %p - %d %B %Y")
+        STATS["last"] = ui.now_ist("%I:%M:%S %p - %d %b %Y")
     else:
         STATS["failed"] += 1
 
 
-def _status_text():
+# ---------------------------------------------------------------------------
+# Status panel
+# ---------------------------------------------------------------------------
+async def _view():
     up = time.time() - STATS["start"]
     rate = STATS["ok"] / up * 3600 if up > 0 else 0
     lines = [
-        "📡 **Live Forward Status**",
+        "📡 **Live Forward**",
+        ui.LINE,
+        f"🟢 Watching `{len(SOURCE_CHATS)}` source chat(s)",
+        ui.row("⏱", "Uptime", ui.fmt_time(up)),
         "",
-        f"Uptime: `{_fmt(up)}`",
-        f"Forwarded: `{STATS['ok']}` | Failed: `{STATS['failed']}`",
-        f"Rate: `{rate:.1f}` per hour",
-        f"Last forwarded: `{STATS['last'] or 'nothing yet'}`",
-        f"Sources watched: `{len(SOURCE_CHATS)}`",
+        ui.row("✅", "Forwarded", ui.num(STATS["ok"])),
+        ui.row("❌", "Failed", ui.num(STATS["failed"])),
+        ui.row("⚡", "Rate", f"{rate:.1f} / hour"),
+        ui.row("🕒", "Last", STATS["last"] or "nothing yet"),
     ]
     if PAIR_COUNTS:
-        lines.append("")
-        for (s, d), n in sorted(PAIR_COUNTS.items(), key=lambda kv: -kv[1])[:10]:
-            lines.append(f"`{s}` → `{d}`: `{n}`")
-    return "\n".join(lines)
-
-
-_STATUS_KB = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("🔄 Refresh", callback_data="fwd_refresh")]]
-)
+        top = sorted(PAIR_COUNTS.items(), key=lambda kv: -kv[1])[:8]
+        names = await asyncio.gather(
+            *[
+                asyncio.gather(ui.chat_title(s, user, bot), ui.chat_title(d, user, bot))
+                for (s, d), _ in top
+            ]
+        )
+        lines += ["", "🔗 **Top routes**"]
+        for ((s, d), n), (st, dt) in zip(top, names):
+            lines.append(f"`{ui.clean(st)}` ➜ `{ui.clean(dt)}` · `{ui.num(n)}`")
+    lines += ["", f"🕒 Updated `{ui.now_ist()}`"]
+    kb = Kb(
+        [
+            [Btn("🔄 Refresh", callback_data="fwd_refresh"), Btn("🧹 Reset stats", callback_data="fwd_reset")],
+            [Btn("🔗 Chat Pairs", callback_data="chats_open"), Btn("🏠 Menu", callback_data="start_cb")],
+        ]
+    )
+    return "\n".join(lines), kb
 
 
 @bot.on_message(filters.command("fwdstatus") & filters.user(ADMINS))
 async def fwd_status(bot, message):
-    await message.reply_text(_status_text(), quote=True, reply_markup=_STATUS_KB)
+    text, kb = await _view()
+    await message.reply_text(text, quote=True, reply_markup=ui.with_close(kb))
 
 
-@bot.on_callback_query(filters.regex("^fwd_refresh$"))
-async def fwd_refresh(bot, query):
-    if query.from_user.id not in ADMINS:
-        await query.answer("Not allowed", show_alert=True)
-        return
-    try:
-        await query.message.edit_text(_status_text(), reply_markup=_STATUS_KB)
-        await query.answer("Updated")
-    except Exception:
-        await query.answer("No change yet")
+@bot.on_callback_query(filters.regex("^fwd_(open|refresh)$") & filters.user(ADMINS))
+async def fwd_open(bot, query):
+    await query.answer("Updated")
+    text, kb = await _view()
+    await ui.safe_edit(query.message, text, kb)
 
 
+@bot.on_callback_query(filters.regex("^fwd_reset$") & filters.user(ADMINS))
+async def fwd_reset(bot, query):
+    STATS.update({"ok": 0, "failed": 0, "last": None, "start": time.time()})
+    PAIR_COUNTS.clear()
+    await query.answer("Stats reset")
+    text, kb = await _view()
+    await ui.safe_edit(query.message, text, kb)
+
+
+# ---------------------------------------------------------------------------
+# Source list refresh
+# ---------------------------------------------------------------------------
 async def get_source():
     global SOURCE_CHATS
     while True:
@@ -136,18 +141,18 @@ async def get_source():
         await asyncio.sleep(60)
 
 
+# ---------------------------------------------------------------------------
+# Handlers
+# ---------------------------------------------------------------------------
 async def _handle(message, via):
     curr_chat = message.chat.id
-    if curr_chat in SOURCE_CHATS:
-        LOGGER.info(
-            "Source post received: chat=%s msg=%s via=%s", curr_chat, message.id, via
-        )
-        if _already_handled(curr_chat, message.id):
-            return
-        dest_chats = await get_dest_by_source(curr_chat)
-
-        for chat in dest_chats:
-            await copy_message(message, chat)
+    if curr_chat not in SOURCE_CHATS:
+        return
+    LOGGER.info("Source post: chat=%s msg=%s via=%s", curr_chat, message.id, via)
+    if _already_handled(curr_chat, message.id):
+        return
+    for chat in await get_dest_by_source(curr_chat):
+        await copy_message(message, chat)
 
 
 # Bot client: works when the bot is a member/admin of the source chat.
@@ -165,7 +170,7 @@ if user is not None:
 
 
 async def _warm_user_cache():
-    """Load the user's chats once after startup so channel updates are delivered."""
+    """Load the user's chats once so channel updates are delivered."""
     if user is None:
         return
     for _ in range(12):
@@ -184,7 +189,7 @@ async def _warm_user_cache():
 
 
 async def _fallback_send(message, chat_id):
-    """Used if a normal copy fails (for example, protected content)."""
+    """Used when a normal copy fails (for example, protected content)."""
     try:
         if not message.media:
             return False
@@ -192,32 +197,30 @@ async def _fallback_send(message, chat_id):
         if media is None:
             return False
         caption = message.caption.html if message.caption else ""
-        await message._client.send_cached_media(
-            chat_id=chat_id, file_id=media.file_id, caption=caption
-        )
+        await message._client.send_cached_media(chat_id=chat_id, file_id=media.file_id, caption=caption)
         return True
     except Exception as e:
-        LOGGER.error(
-            "Fallback send failed for %s/%s: %s", message.chat.id, message.id, e
-        )
+        LOGGER.error("Fallback send failed for %s/%s: %s", message.chat.id, message.id, e)
         return False
 
 
-async def copy_message(message, chat_id):
-    mess = message
-    mess.link_preview_options = LinkPreviewOptions(is_disabled=True)
+async def copy_message(message, chat_id, attempts=5):
+    message.link_preview_options = LinkPreviewOptions(is_disabled=True)
     src = message.chat.id
-    try:
-        await mess.copy(chat_id)
-        _record(src, chat_id, True)
-    except FloodWait as e:
-        await asyncio.sleep(e.value + 1)
-        await copy_message(message, chat_id)
-        return
-    except Exception as e:
-        LOGGER.error("Copy failed for %s/%s: %s", message.chat.id, message.id, e)
-        ok = await _fallback_send(message, chat_id)
-        _record(src, chat_id, ok)
+    for _ in range(attempts):
+        try:
+            await message.copy(chat_id)
+            _record(src, chat_id, True)
+            break
+        except FloodWait as e:
+            LOGGER.warning("FloodWait %ss while forwarding", e.value)
+            await asyncio.sleep(e.value + 1)
+        except Exception as e:
+            LOGGER.error("Copy failed for %s/%s: %s", src, message.id, e)
+            _record(src, chat_id, await _fallback_send(message, chat_id))
+            break
+    else:
+        _record(src, chat_id, False)
     await asyncio.sleep(1)
 
 
