@@ -2,6 +2,7 @@
 """Shared UI helpers: cards, progress bars, keyboards, safe editing, prompts."""
 import asyncio
 import time
+from collections import OrderedDict
 from datetime import datetime
 
 import pytz
@@ -115,6 +116,21 @@ HELP_TEXT = "\n".join(
 # ---------------------------------------------------------------------------
 # Keyboards
 # ---------------------------------------------------------------------------
+# Remembers which user message each bot panel answers, so Close can remove both.
+_REQUESTS = OrderedDict()
+
+
+def remember_request(bot_msg, user_msg):
+    _REQUESTS[(bot_msg.chat.id, bot_msg.id)] = user_msg.id
+    while len(_REQUESTS) > 500:
+        _REQUESTS.popitem(last=False)
+
+
+def request_id_of(msg):
+    """ID of the user's command this panel answers (reply target or remembered)."""
+    return _REQUESTS.pop((msg.chat.id, msg.id), None) or getattr(msg, "reply_to_message_id", None)
+
+
 def close_btn(label="✖️ Close"):
     return Btn(label, callback_data="close_msg")
 
@@ -287,10 +303,19 @@ _BG = set()
 
 
 async def delete_quiet(msg):
+    """Delete a message; never raises. Failures are logged so they can be diagnosed."""
     try:
         await msg.delete()
-    except Exception:
-        pass
+    except MessageIdInvalid:
+        pass  # already gone
+    except FloodWait as e:
+        await asyncio.sleep(e.value + 1)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        LOGGER.warning("Could not delete message %s: %s", getattr(msg, "id", "?"), e)
 
 
 def schedule_delete(msg, secs):
@@ -450,8 +475,7 @@ async def ask_int(bot, chat_id, user_id, prompt, *, prefix=None, timeout=300, tr
         resp = await ask_text(bot, chat_id, user_id, prompt, timeout)
         if resp is None:
             return None
-        text = (resp.text or "").strip()
-        await delete_quiet(resp)
+        text = (resp.text or "").strip()  # reply is already deleted by capture_input
         try:
             int(text)
         except ValueError:
