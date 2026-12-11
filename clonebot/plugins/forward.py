@@ -10,6 +10,7 @@ from collections import deque
 from sqlite3 import OperationalError
 
 from pyrogram import filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Kb
@@ -206,7 +207,9 @@ async def _fallback_send(message, chat_id):
         if media is None:
             return False
         caption = message.caption.html if message.caption else ""
-        await message._client.send_cached_media(chat_id=chat_id, file_id=media.file_id, caption=caption)
+        await message._client.send_cached_media(
+            chat_id=chat_id, file_id=media.file_id, caption=caption, parse_mode=ParseMode.HTML
+        )
         return True
     except Exception as e:
         LOGGER.error("Fallback send failed for %s/%s: %s", message.chat.id, message.id, e)
@@ -249,7 +252,8 @@ def _input_media(msg):
         "audio": InputMediaAudio,
         "document": InputMediaDocument,
     }.get(kind)
-    return cls(media.file_id, caption=caption) if cls else None
+    # HTML explicitly: the default parser would eat characters like __ -- ~~ in names
+    return cls(media.file_id, caption=caption, parse_mode=ParseMode.HTML) if cls else None
 
 
 async def _flush_album(key):
