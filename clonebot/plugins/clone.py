@@ -18,6 +18,7 @@ from pyrogram.errors import (
     FileReferenceEmpty,
     FileReferenceExpired,
     FloodWait,
+    MediaCaptionTooLong,
     MediaEmpty,
     PeerIdInvalid,
     UserNotParticipant,
@@ -108,7 +109,7 @@ def fit_caption(caption, limit=1024):
     return caption[: limit - 1].rstrip() + "…"
 
 
-async def get_caption(original_caption, file_name):
+async def get_caption(original_caption, file_name, file_id):
     """Returns (caption, parse_mode).
 
     * Original captions are sent EXACTLY as stored (parsing disabled). With the
@@ -118,7 +119,10 @@ async def get_caption(original_caption, file_name):
       name is escaped before it is inserted.
     """
     custom = await get_custom_caption()
-    if custom:
+    # Photos (and unnamed media) are stored with the file_id as their "name".
+    # Never publish that: keep the original caption for such files instead.
+    unnamed = re.sub(r"_group_\d+$", "", file_name or "") == file_id
+    if custom and not (unnamed and "{file_name}" in custom):
         clean_name = re.sub(r"_group_\d+$", "", file_name or "")  # album marker added by /index
         return custom.replace("{file_name}", html.escape(clean_name)), ParseMode.HTML
     return original_caption, ParseMode.DISABLED
@@ -149,9 +153,38 @@ async def _with_flood(fn, tries=10):
 # ---------------------------------------------------------------------------
 # Sending
 # ---------------------------------------------------------------------------
+async def _send_original(client, chat_id, it):
+    """Send the media with the source post's caption and formatting, unchanged.
+
+    Returns False if that is not possible, so the caller can use the stored data.
+    """
+    msg = await _with_flood(
+        lambda: client.get_messages(_to_int(it.from_channel), int(it.message_id))
+    )
+    media = getattr(msg, it.file_type, None)
+    if media is None:
+        return False
+    try:
+        await _with_flood(
+            lambda: client.send_cached_media(
+                chat_id=chat_id,
+                file_id=media.file_id,
+                caption=msg.caption or "",
+                parse_mode=ParseMode.DISABLED,  # no entities: keep the text literally
+                caption_entities=msg.caption_entities,
+                show_caption_above_media=getattr(msg, "show_caption_above_media", None),
+            )
+        )
+    except MediaCaptionTooLong:
+        return False
+    return True
+
+
 async def _send_bot(chat_id, it, caption, mode):
     try:
         if it.file_type in MEDIA_TYPES:
+            if mode == ParseMode.DISABLED and await _send_original(bot, chat_id, it):
+                return True
             try:
                 await _with_flood(
                     lambda: bot.send_cached_media(
@@ -166,8 +199,8 @@ async def _send_bot(chat_id, it, caption, mode):
                 chat_id=chat_id,
                 from_chat_id=_to_int(it.from_channel),
                 message_id=int(it.message_id),
-                caption=caption,
-                parse_mode=mode,
+                caption=None if mode == ParseMode.DISABLED else caption,
+                parse_mode=None if mode == ParseMode.DISABLED else mode,
             )
         )
         return True
@@ -196,6 +229,8 @@ async def _refetch_and_send(chat_id, it, caption, mode):
 async def _send_user(chat_id, it, caption, mode):
     try:
         if it.file_type in MEDIA_TYPES:
+            if mode == ParseMode.DISABLED and await _send_original(user, chat_id, it):
+                return True
             try:
                 await _with_flood(
                     lambda: user.send_cached_media(
@@ -210,8 +245,8 @@ async def _send_user(chat_id, it, caption, mode):
                 chat_id=chat_id,
                 from_chat_id=_to_int(it.from_channel),
                 message_id=int(it.message_id),
-                caption=caption,
-                parse_mode=mode,
+                caption=None if mode == ParseMode.DISABLED else caption,
+                parse_mode=None if mode == ParseMode.DISABLED else mode,
             )
         )
         return True
@@ -292,7 +327,7 @@ async def run_clone(panel_msg, resume_count=0):
                 if is_user and user is None:
                     raise _Halt("error", "User session is not configured.")
 
-                caption, mode = await get_caption(it.caption, it.file_name)
+                caption, mode = await get_caption(it.caption, it.file_name, it.file_id)
                 caption = fit_caption(caption, caption_limit if is_user else 1024)
 
                 if is_user:
